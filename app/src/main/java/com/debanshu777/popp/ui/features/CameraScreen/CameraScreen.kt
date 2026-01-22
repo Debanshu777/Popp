@@ -5,10 +5,12 @@ import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
 import android.provider.MediaStore
+import androidx.annotation.OptIn
 import androidx.annotation.RequiresPermission
 import androidx.camera.compose.CameraXViewfinder
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ExperimentalZeroShutterLag
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
@@ -28,6 +30,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Stop
@@ -39,6 +42,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,22 +52,23 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.flow.MutableStateFlow
 
+@OptIn(ExperimentalZeroShutterLag::class)
 @SuppressLint("MissingPermission")
 @Composable
 fun CameraScreen() {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-
     var camera by remember { mutableStateOf<Camera?>(null) }
     var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
     var videoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
     var activeRecording by remember { mutableStateOf<Recording?>(null) }
+    var useFront by rememberSaveable { mutableStateOf(false) }
+    val selector = if (useFront) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
 
     val surfaceRequests = remember { MutableStateFlow<SurfaceRequest?>(null) }
     val surfaceRequest by surfaceRequests.collectAsState(initial = null)
 
-    // Bind all use cases
-    LaunchedEffect(Unit) {
+    LaunchedEffect(selector) {
         val provider = ProcessCameraProvider.awaitInstance(context)
 
         val preview = Preview.Builder().build().apply {
@@ -71,7 +76,7 @@ fun CameraScreen() {
         }
 
         imageCapture = ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG)
             .build()
 
         val recorder = Recorder.Builder()
@@ -79,9 +84,10 @@ fun CameraScreen() {
             .build()
         videoCapture = VideoCapture.withOutput(recorder)
 
+        provider.unbindAll()
         camera = provider.bindToLifecycle(
             lifecycleOwner,
-            CameraSelector.DEFAULT_BACK_CAMERA,
+            selector,
             preview,
             imageCapture!!,
             videoCapture!!
@@ -100,6 +106,14 @@ fun CameraScreen() {
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 32.dp)
         ) {
+            IconButton(
+                onClick = { useFront = !useFront }
+            ) {
+                Icon(Icons.Default.Cameraswitch, "Take Photo")
+            }
+
+            Spacer(modifier = Modifier.width(32.dp))
+
             IconButton(
                 onClick = { capturePhoto(context, imageCapture) }
             ) {
@@ -134,7 +148,7 @@ private fun capturePhoto(context: Context, imageCapture: ImageCapture?) {
     val contentValues = ContentValues().apply {
         put(MediaStore.Images.Media.DISPLAY_NAME, name)
         put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-        // On Android 10+ you could also set RELATIVE_PATH = "DCIM/CameraX"
+        put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/Popp")
     }
 
     val outputOptions = ImageCapture.OutputFileOptions.Builder(
@@ -165,17 +179,16 @@ private fun toggleRecording(
 ): Recording? {
     val capture = videoCapture ?: return null
 
-    // Stop if already recording
     if (currentRecording != null) {
         currentRecording.stop()
         return null
     }
 
-    // Start new recording
     val name = "VID_${System.currentTimeMillis()}.mp4"
     val contentValues = ContentValues().apply {
         put(MediaStore.Video.Media.DISPLAY_NAME, name)
-        // On Android 10+ you could also set RELATIVE_PATH = "DCIM/CameraX"
+        put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+        put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/Popp")
     }
 
     val outputOptions = MediaStoreOutputOptions.Builder(
@@ -185,7 +198,7 @@ private fun toggleRecording(
 
     return capture.output
         .prepareRecording(context, outputOptions)
-        .withAudioEnabled() // mic permission is ensured by PermissionGate above
+        .withAudioEnabled()
         .start(ContextCompat.getMainExecutor(context)) { event ->
             // Handle recording events (e.g., finalize, error)
         }
