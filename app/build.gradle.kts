@@ -31,8 +31,8 @@ android {
         }
     }
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_11
-        targetCompatibility = JavaVersion.VERSION_11
+        sourceCompatibility = JavaVersion.VERSION_23
+        targetCompatibility = JavaVersion.VERSION_23
     }
     buildFeatures {
         compose = true
@@ -58,17 +58,13 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.test.manifest)
 
     implementation(libs.androidx.compose.material.icons.extended)
-    // The following line is optional, as the core library is included indirectly by camera-camera2
+
     implementation(libs.androidx.camera.core)
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.compose)
-    // If you want to additionally use the CameraX Lifecycle library
     implementation(libs.androidx.camera.lifecycle)
-    // If you want to additionally use the CameraX VideoCapture library
     implementation(libs.androidx.camera.video)
-    // If you want to additionally use the CameraX View class
     implementation(libs.androidx.camera.view)
-    // If you want to additionally use the CameraX Extensions library
     implementation(libs.androidx.camera.extensions)
     
     // Hilt dependencies

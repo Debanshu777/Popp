@@ -15,8 +15,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 private const val TAG = "LocalMediaRepository"
-private const val IMAGE_PREFIX = "POP_IMG_"
-private const val VIDEO_PREFIX = "POPP_VID_"
 
 class LocalMediaRepository @Inject constructor(
     @ApplicationContext private val context: Context
@@ -37,7 +35,7 @@ class LocalMediaRepository @Inject constructor(
         )
 
         val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?"
-        val selectionArgs = arrayOf("$IMAGE_PREFIX%")
+        val selectionArgs = arrayOf("${MediaConstants.IMAGE_PREFIX}%")
 
         val sortOrder = "${MediaStore.MediaColumns.DATE_ADDED} DESC"
 
@@ -77,7 +75,7 @@ class LocalMediaRepository @Inject constructor(
         )
 
         val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?"
-        val selectionArgs = arrayOf("$VIDEO_PREFIX%")
+        val selectionArgs = arrayOf("${MediaConstants.VIDEO_PREFIX}%")
 
         val sortOrder = "${MediaStore.MediaColumns.DATE_ADDED} DESC"
 
