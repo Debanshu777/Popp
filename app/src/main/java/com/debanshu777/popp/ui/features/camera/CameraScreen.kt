@@ -1,4 +1,4 @@
-package com.debanshu777.popp.ui.features.CameraScreen
+package com.debanshu777.popp.ui.features.camera
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -70,7 +70,6 @@ fun CameraScreen() {
 
     LaunchedEffect(selector) {
         val provider = ProcessCameraProvider.awaitInstance(context)
-
         val preview = Preview.Builder().build().apply {
             setSurfaceProvider { req -> surfaceRequests.value = req }
         }
@@ -144,7 +143,7 @@ fun CameraScreen() {
 private fun capturePhoto(context: Context, imageCapture: ImageCapture?) {
     val capture = imageCapture ?: return
 
-    val name = "IMG_${System.currentTimeMillis()}.jpg"
+    val name = "POP_IMG_${System.currentTimeMillis()}.jpg"
     val contentValues = ContentValues().apply {
         put(MediaStore.Images.Media.DISPLAY_NAME, name)
         put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
@@ -162,10 +161,8 @@ private fun capturePhoto(context: Context, imageCapture: ImageCapture?) {
         ContextCompat.getMainExecutor(context),
         object : ImageCapture.OnImageSavedCallback {
             override fun onImageSaved(output: ImageCapture.OutputFileResults) {
-                // Success: output.savedUri
             }
             override fun onError(exception: ImageCaptureException) {
-                // Handle error
             }
         }
     )
@@ -184,7 +181,7 @@ private fun toggleRecording(
         return null
     }
 
-    val name = "VID_${System.currentTimeMillis()}.mp4"
+    val name = "POPP_VID_${System.currentTimeMillis()}.mp4"
     val contentValues = ContentValues().apply {
         put(MediaStore.Video.Media.DISPLAY_NAME, name)
         put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
@@ -200,6 +197,5 @@ private fun toggleRecording(
         .prepareRecording(context, outputOptions)
         .withAudioEnabled()
         .start(ContextCompat.getMainExecutor(context)) { event ->
-            // Handle recording events (e.g., finalize, error)
         }
 }
