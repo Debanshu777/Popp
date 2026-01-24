@@ -1,3 +1,36 @@
 <resources>
     <string name="app_name">Popp</string>
+    
+    <!-- Permission screen strings -->
+    <string name="request_permission">Allow Access</string>
+    <string name="navigate_to_settings">Open App Settings</string>
+
+    <!-- Camera permission -->
+    <string name="camera_permission_screen_title">Enable Camera</string>
+    <string name="camera_permission_required_rationale">Please provide permission to access the camera. It is necessary for this app to function.</string>
+    <string name="camera_permission_declined_rationale">The app requires the camera to function. To use this app, go to the app\'s settings and grant the camera permission.</string>
+    <string name="camera_permission_accessibility_text">An icon representing a camera</string>
+
+    <!-- Microphone permission -->
+    <string name="microphone_permission_screen_title">Enable Audio Recording</string>
+    <string name="microphone_permission_required_rationale">Please provide permission to enable audio in video recording. Videos will be mute if this permission is denied.</string>
+    <string name="microphone_permission_accessibility_text">An icon representing a microphone</string>
+
+    <!-- Read Media Images permission -->
+    <string name="read_media_images_permission_screen_title">Allow Access to Photos</string>
+    <string name="read_media_images_permission_required_rationale">Please provide permission to access your photos. This is necessary to display images in the gallery.</string>
+    <string name="read_media_images_permission_declined_rationale">The app needs access to your photos to display them in the gallery. To use this feature, go to the app\'s settings and grant the photos permission.</string>
+    <string name="read_media_images_permission_accessibility_text">An icon representing a photo library</string>
+
+    <!-- Read Media Video permission -->
+    <string name="read_media_video_permission_screen_title">Allow Access to Videos</string>
+    <string name="read_media_video_permission_required_rationale">Please provide permission to access your videos. This is necessary to display videos in the gallery.</string>
+    <string name="read_media_video_permission_declined_rationale">The app needs access to your videos to display them in the gallery. To use this feature, go to the app\'s settings and grant the videos permission.</string>
+    <string name="read_media_video_permission_accessibility_text">An icon representing a video library</string>
+
+    <!-- Read External Storage permission (for older Android versions) -->
+    <string name="read_external_storage_permission_screen_title">Allow Access to Storage</string>
+    <string name="read_external_storage_permission_required_rationale">Please provide permission to access your media files. This is necessary to display photos and videos in the gallery.</string>
+    <string name="read_external_storage_permission_declined_rationale">The app needs access to your storage to display media files in the gallery. To use this feature, go to the app\'s settings and grant the storage permission.</string>
+    <string name="read_external_storage_permission_accessibility_text">An icon representing a file folder</string>
 </resources>

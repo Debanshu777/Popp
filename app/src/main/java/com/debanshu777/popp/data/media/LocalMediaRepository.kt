@@ -17,7 +17,7 @@ import kotlinx.coroutines.withContext
 private const val TAG = "LocalMediaRepository"
 
 class LocalMediaRepository @Inject constructor(
-    @ApplicationContext private val context: Context
+    @param:ApplicationContext private val context: Context
 ) : MediaRepository {
     private val contentResolver: ContentResolver = context.contentResolver
 

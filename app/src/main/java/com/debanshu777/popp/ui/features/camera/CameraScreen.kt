@@ -30,12 +30,13 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.viewmodel.compose.viewModel
 
 @OptIn(ExperimentalZeroShutterLag::class)
 @SuppressLint("MissingPermission")
 @Composable
 fun CameraScreen(
-    viewModel: CameraViewModel = hiltViewModel()
+    viewModel: CameraViewModel = viewModel()
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     

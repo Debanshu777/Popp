@@ -32,11 +32,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.debanshu777.popp.data.media.MediaDescriptor
 
 @Composable
 fun GalleryScreen(
-    viewModel: GalleryViewModel = hiltViewModel()
+    viewModel: GalleryViewModel = viewModel()
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val context = LocalContext.current
