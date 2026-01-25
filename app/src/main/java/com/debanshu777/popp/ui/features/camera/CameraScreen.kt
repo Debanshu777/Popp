@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.Collections
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Stop
@@ -27,7 +28,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -36,7 +37,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 @SuppressLint("MissingPermission")
 @Composable
 fun CameraScreen(
-    viewModel: CameraViewModel = viewModel()
+    viewModel: CameraViewModel = hiltViewModel(),
+    onNavigateToGallery: () -> Unit = {}
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     
@@ -72,9 +74,9 @@ fun CameraScreen(
                 .padding(bottom = 32.dp)
         ) {
             IconButton(
-                onClick = { viewModel.toggleCamera() }
+                onClick = onNavigateToGallery
             ) {
-                Icon(Icons.Default.Cameraswitch, "Switch Camera")
+                Icon(Icons.Default.Collections, "Open Gallery")
             }
 
             Spacer(modifier = Modifier.width(32.dp))
@@ -95,6 +97,14 @@ fun CameraScreen(
                     else Icons.Default.Stop,
                     "Record Video"
                 )
+            }
+
+            Spacer(modifier = Modifier.width(32.dp))
+
+            IconButton(
+                onClick = { viewModel.toggleCamera() }
+            ) {
+                Icon(Icons.Default.Cameraswitch, "Switch Camera")
             }
         }
         

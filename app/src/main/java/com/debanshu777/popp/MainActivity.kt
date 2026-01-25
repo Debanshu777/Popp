@@ -9,15 +9,20 @@ import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.material3.BottomSheetScaffold
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Text
-import androidx.compose.material3.rememberBottomSheetScaffoldState
+import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.Modifier
+import androidx.lifecycle.viewmodel.navigation3.rememberViewModelStoreNavEntryDecorator
+import androidx.navigation3.runtime.NavKey
+import androidx.navigation3.runtime.entryProvider
+import androidx.navigation3.runtime.rememberNavBackStack
+import androidx.navigation3.runtime.rememberSaveableStateHolderNavEntryDecorator
+import androidx.navigation3.ui.NavDisplay
+import androidx.savedstate.serialization.SavedStateConfiguration
+import com.debanshu777.popp.navigation.NavigableScreen
 import com.debanshu777.popp.ui.features.camera.CameraScreen
 import com.debanshu777.popp.ui.features.gallery.GalleryScreen
 import com.debanshu777.popp.ui.features.permissions.PermissionsScreen
@@ -25,7 +30,19 @@ import com.debanshu777.popp.ui.theme.PoppTheme
 import com.google.accompanist.permissions.ExperimentalPermissionsApi
 import com.google.accompanist.permissions.rememberMultiplePermissionsState
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.serialization.modules.SerializersModule
+import kotlinx.serialization.modules.polymorphic
 
+private val config =
+    SavedStateConfiguration {
+        serializersModule =
+            SerializersModule {
+                polymorphic(NavKey::class) {
+                    subclass(NavigableScreen.Camera::class, NavigableScreen.Camera.serializer())
+                    subclass(NavigableScreen.Gallery::class, NavigableScreen.Gallery.serializer())
+                }
+            }
+    }
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
     @OptIn(ExperimentalMaterial3Api::class, ExperimentalPermissionsApi::class)
@@ -80,24 +97,28 @@ class MainActivity : ComponentActivity() {
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     private fun MainContent() {
-        val scaffoldState = rememberBottomSheetScaffoldState()
-        BottomSheetScaffold(
-            scaffoldState = scaffoldState,
-            sheetPeekHeight = 0.dp,
-            sheetContent = {
-                Text(text = "Hello")
-            },
-        ) { _ ->
-            val pagerState = rememberPagerState(
-                pageCount = {
-                    2
-                })
-            HorizontalPager(state = pagerState) { page ->
-                when (page) {
-                    0 -> CameraScreen()
-                    1 -> GalleryScreen()
+        val backStack = rememberNavBackStack(config,NavigableScreen.Camera)
+        Scaffold { innerPadding ->
+            NavDisplay(
+                modifier = Modifier.padding(innerPadding),
+                backStack = backStack,
+                onBack = { backStack.removeLastOrNull() },
+                entryDecorators =
+                    listOf(
+                        rememberSaveableStateHolderNavEntryDecorator(),
+                        rememberViewModelStoreNavEntryDecorator(),
+                    ),
+                entryProvider = entryProvider {
+                    entry<NavigableScreen.Camera> {
+                        CameraScreen(
+                            onNavigateToGallery = { backStack.add(NavigableScreen.Gallery) }
+                        )
+                    }
+                    entry<NavigableScreen.Gallery> {
+                        GalleryScreen()
+                    }
                 }
-            }
+            )
         }
     }
 }
