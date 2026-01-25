@@ -69,6 +69,9 @@ class CameraViewModel @Inject constructor(
     private val _snackbarMessage = Channel<String>(Channel.CONFLATED)
     val snackbarMessage = _snackbarMessage.receiveAsFlow()
 
+    private val _selectedMode = MutableStateFlow<CameraMode>(CameraMode.Photo)
+    val selectedMode: StateFlow<CameraMode> = _selectedMode.asStateFlow()
+
     private var cameraProvider: ProcessCameraProvider? = null
     private var cameraJob: Job? = null
 
@@ -136,6 +139,10 @@ class CameraViewModel @Inject constructor(
 
     fun toggleCamera() {
         _useFront.update { !it }
+    }
+
+    fun setMode(mode: CameraMode) {
+        _selectedMode.value = mode
     }
 
     fun capturePhoto() {

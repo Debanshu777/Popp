@@ -100,7 +100,7 @@ class MainActivity : ComponentActivity() {
         val backStack = rememberNavBackStack(config,NavigableScreen.Camera)
         Scaffold { innerPadding ->
             NavDisplay(
-                modifier = Modifier.padding(innerPadding),
+                modifier = Modifier.padding(bottom = innerPadding.calculateBottomPadding()),
                 backStack = backStack,
                 onBack = { backStack.removeLastOrNull() },
                 entryDecorators =
