@@ -10,12 +10,16 @@ import androidx.annotation.OptIn
 import androidx.annotation.RequiresPermission
 import com.debanshu777.popp.data.media.MediaConstants
 import androidx.camera.core.Camera
+import androidx.camera.core.CameraControl
+import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalZeroShutterLag
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.core.SurfaceRequest
+import androidx.camera.core.TorchState
+import androidx.camera.core.ZoomState
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.lifecycle.awaitInstance
 import androidx.camera.video.MediaStoreOutputOptions
@@ -72,6 +76,18 @@ class CameraViewModel @Inject constructor(
     private val _selectedMode = MutableStateFlow<CameraMode>(CameraMode.Photo)
     val selectedMode: StateFlow<CameraMode> = _selectedMode.asStateFlow()
 
+    private val _flashEnabled = MutableStateFlow(false)
+    val flashEnabled: StateFlow<Boolean> = _flashEnabled.asStateFlow()
+
+    private val _currentZoom = MutableStateFlow(1.0f)
+    val currentZoom: StateFlow<Float> = _currentZoom.asStateFlow()
+
+    private val _availableZoomLevels = MutableStateFlow<List<Float>>(listOf(1.0f))
+    val availableZoomLevels: StateFlow<List<Float>> = _availableZoomLevels.asStateFlow()
+
+    private val _hasFlashUnit = MutableStateFlow(false)
+    val hasFlashUnit: StateFlow<Boolean> = _hasFlashUnit.asStateFlow()
+
     private var cameraProvider: ProcessCameraProvider? = null
     private var cameraJob: Job? = null
 
@@ -116,6 +132,17 @@ class CameraViewModel @Inject constructor(
                     videoCaptureUseCase
                 )
                 _camera.value = cameraInstance
+                
+                // Initialize camera info states
+                cameraInstance.cameraInfo.let { cameraInfo ->
+                    _hasFlashUnit.value = cameraInfo.hasFlashUnit()
+                    updateAvailableZoomLevels(cameraInfo)
+                    
+                    // Initialize zoom from current state
+                    cameraInfo.zoomState.value?.let { zoomState ->
+                        _currentZoom.value = zoomState.zoomRatio
+                    }
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to start camera", e)
                 _camera.value = null
@@ -135,10 +162,87 @@ class CameraViewModel @Inject constructor(
         _imageCapture.value = null
         _videoCapture.value = null
         _surfaceRequest.value = null
+        _flashEnabled.value = false
+        _currentZoom.value = 1.0f
+        _availableZoomLevels.value = listOf(1.0f)
+        _hasFlashUnit.value = false
     }
 
     fun toggleCamera() {
         _useFront.update { !it }
+    }
+
+    fun toggleFlash() {
+        val camera = _camera.value ?: return
+        val currentFlashState = _flashEnabled.value
+        val newFlashState = !currentFlashState
+        
+        _flashEnabled.value = newFlashState
+        camera.cameraControl.enableTorch(newFlashState)
+            .addListener({
+                // Update state based on actual result
+                camera.cameraInfo.torchState.value?.let { torchState ->
+                    _flashEnabled.value = torchState == TorchState.ON
+                }
+            }, ContextCompat.getMainExecutor(context))
+    }
+
+    fun cycleZoom() {
+        val camera = _camera.value ?: return
+        val availableLevels = _availableZoomLevels.value
+        if (availableLevels.isEmpty()) return
+        
+        val currentZoom = _currentZoom.value
+        val currentIndex = availableLevels.indexOfFirst { 
+            kotlin.math.abs(it - currentZoom) < 0.01f 
+        }
+        
+        val nextIndex = if (currentIndex >= 0 && currentIndex < availableLevels.size - 1) {
+            currentIndex + 1
+        } else {
+            0 // Cycle back to first
+        }
+        
+        val nextZoom = availableLevels[nextIndex]
+        _currentZoom.value = nextZoom
+        camera.cameraControl.setZoomRatio(nextZoom)
+            .addListener({
+                // Update state based on actual result
+                camera.cameraInfo.zoomState.value?.let { zoomState ->
+                    _currentZoom.value = zoomState.zoomRatio
+                }
+            }, ContextCompat.getMainExecutor(context))
+    }
+
+    fun updateFlashState(enabled: Boolean) {
+        _flashEnabled.value = enabled
+    }
+
+    fun updateZoomState(zoom: Float) {
+        _currentZoom.value = zoom
+    }
+
+    private fun updateAvailableZoomLevels(cameraInfo: CameraInfo) {
+        val zoomState = cameraInfo.zoomState.value ?: return
+        val minZoom = zoomState.minZoomRatio
+        val maxZoom = zoomState.maxZoomRatio
+        
+        // Create preset zoom levels
+        val presetLevels = listOf(0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 5.0f)
+        
+        // Filter to only include levels within camera capabilities
+        val availableLevels = presetLevels.filter { it >= minZoom && it <= maxZoom }
+        
+        // Ensure 1.0x is included if within range, and sort
+        val finalLevels = if (availableLevels.contains(1.0f)) {
+            availableLevels.sorted()
+        } else if (1.0f >= minZoom && 1.0f <= maxZoom) {
+            (availableLevels + 1.0f).sorted()
+        } else {
+            availableLevels.sorted()
+        }
+        
+        _availableZoomLevels.value = finalLevels.ifEmpty { listOf(1.0f.coerceIn(minZoom, maxZoom)) }
     }
 
     fun setMode(mode: CameraMode) {
