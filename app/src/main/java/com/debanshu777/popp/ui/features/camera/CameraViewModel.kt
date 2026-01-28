@@ -5,6 +5,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.provider.MediaStore
 import android.util.Log
+import android.view.Surface
+import android.view.WindowManager
 import androidx.annotation.OptIn
 import androidx.annotation.RequiresPermission
 import androidx.camera.core.Camera
@@ -254,10 +256,25 @@ class CameraViewModel @Inject constructor(
         }
 
         val name = "${MediaConstants.IMAGE_PREFIX}${System.currentTimeMillis()}.jpg"
+        
+        // Get display rotation and convert to EXIF orientation
+        val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val displayRotation = windowManager.defaultDisplay.rotation
+        val orientation = when (displayRotation) {
+            Surface.ROTATION_0 -> 0
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        
         val contentValues = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, name)
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/Popp")
+            put(MediaStore.Images.Media.DATE_TAKEN, System.currentTimeMillis())
+            put(MediaStore.Images.Media.DATE_ADDED, System.currentTimeMillis() / 1000)
+            put(MediaStore.Images.Media.ORIENTATION, orientation)
         }
 
         val outputOptions = ImageCapture.OutputFileOptions.Builder(
@@ -317,6 +334,8 @@ class CameraViewModel @Inject constructor(
                     put(MediaStore.Video.Media.DISPLAY_NAME, name)
                     put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
                     put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/Popp")
+                    put(MediaStore.Video.Media.DATE_TAKEN, System.currentTimeMillis())
+                    put(MediaStore.Video.Media.DATE_ADDED, System.currentTimeMillis() / 1000)
                 }
 
                 val outputOptions = MediaStoreOutputOptions.Builder(

@@ -28,9 +28,16 @@ class GalleryViewModel @Inject constructor(
             _uiState.update { it.copy(isLoading = true, error = null) }
             try {
                 val media = mediaRepository.getAllMedia()
+                val currentViewMode = _uiState.value.viewMode
+                val segmentedMedia = when (currentViewMode) {
+                    GalleryViewMode.DAILY -> media.groupByDate()
+                    GalleryViewMode.MONTHLY -> media.groupByMonth()
+                }
+                
                 _uiState.update {
                     it.copy(
                         media = media,
+                        segmentedMedia = segmentedMedia,
                         isLoading = false,
                         error = null
                     )
@@ -43,6 +50,19 @@ class GalleryViewModel @Inject constructor(
                     )
                 }
             }
+        }
+    }
+
+    fun setViewMode(mode: GalleryViewMode) {
+        if (_uiState.value.viewMode != mode) {
+            _uiState.update { it.copy(viewMode = mode) }
+
+            val segmentedMedia = when (mode) {
+                GalleryViewMode.DAILY -> _uiState.value.media.groupByDate()
+                GalleryViewMode.MONTHLY -> _uiState.value.media.groupByMonth()
+            }
+            
+            _uiState.update { it.copy(segmentedMedia = segmentedMedia) }
         }
     }
 
