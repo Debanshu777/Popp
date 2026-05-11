@@ -28,16 +28,10 @@ class GalleryViewModel @Inject constructor(
             _uiState.update { it.copy(isLoading = true, error = null) }
             try {
                 val media = mediaRepository.getAllMedia()
-                val currentViewMode = _uiState.value.viewMode
-                val segmentedMedia = when (currentViewMode) {
-                    GalleryViewMode.DAILY -> media.groupByDate()
-                    GalleryViewMode.MONTHLY -> media.groupByMonth()
-                }
-                
                 _uiState.update {
                     it.copy(
                         media = media,
-                        segmentedMedia = segmentedMedia,
+                        segmentedMedia = media.segmentBy(it.viewMode),
                         isLoading = false,
                         error = null
                     )
@@ -54,15 +48,12 @@ class GalleryViewModel @Inject constructor(
     }
 
     fun setViewMode(mode: GalleryViewMode) {
-        if (_uiState.value.viewMode != mode) {
-            _uiState.update { it.copy(viewMode = mode) }
-
-            val segmentedMedia = when (mode) {
-                GalleryViewMode.DAILY -> _uiState.value.media.groupByDate()
-                GalleryViewMode.MONTHLY -> _uiState.value.media.groupByMonth()
-            }
-            
-            _uiState.update { it.copy(segmentedMedia = segmentedMedia) }
+        _uiState.update { state ->
+            if (state.viewMode == mode) return@update state
+            state.copy(
+                viewMode = mode,
+                segmentedMedia = state.media.segmentBy(mode)
+            )
         }
     }
 
@@ -70,12 +61,23 @@ class GalleryViewModel @Inject constructor(
         viewModelScope.launch {
             val success = mediaRepository.deleteMedia(mediaDescriptor)
             if (success) {
-                loadMedia()
-            } else {
-                _uiState.update {
-                    it.copy(error = "Failed to delete media")
+                _uiState.update { state ->
+                    val remaining = state.media - mediaDescriptor
+                    state.copy(
+                        media = remaining,
+                        segmentedMedia = remaining.segmentBy(state.viewMode)
+                    )
                 }
+            } else {
+                _uiState.update { it.copy(error = "Failed to delete media") }
             }
         }
+    }
+
+    private fun List<MediaDescriptor.Content>.segmentBy(
+        mode: GalleryViewMode
+    ): Map<String, List<MediaDescriptor.Content>> = when (mode) {
+        GalleryViewMode.DAILY -> groupByDate()
+        GalleryViewMode.MONTHLY -> groupByMonth()
     }
 }

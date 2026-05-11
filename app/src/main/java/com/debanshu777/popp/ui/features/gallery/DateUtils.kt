@@ -1,103 +1,63 @@
 package com.debanshu777.popp.ui.features.gallery
 
 import com.debanshu777.popp.data.media.MediaDescriptor
-import java.text.SimpleDateFormat
-import java.util.*
+import java.time.Instant
+import java.time.LocalDate
+import java.time.YearMonth
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
-private fun formatDailyHeader(calendar: Calendar): String {
-    val today = Calendar.getInstance()
-    val yesterday = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -1) }
-    
-    return when {
-        isSameDay(calendar, today) -> "Today"
-        isSameDay(calendar, yesterday) -> "Yesterday"
-        else -> {
-            val dateFormat = SimpleDateFormat("MMMM d, yyyy", Locale.getDefault())
-            dateFormat.format(calendar.time)
-        }
-    }
+private val dailyFormatter = DateTimeFormatter.ofPattern("MMMM d, yyyy", Locale.getDefault())
+private val monthlyFormatter = DateTimeFormatter.ofPattern("MMMM yyyy", Locale.getDefault())
+
+/** MediaStore stores DATE_ADDED in seconds. */
+private fun Long.secondsToLocalDate(): LocalDate =
+    Instant.ofEpochSecond(this).atZone(ZoneId.systemDefault()).toLocalDate()
+
+private fun formatDailyHeader(date: LocalDate, today: LocalDate): String = when (date) {
+    today -> "Today"
+    today.minusDays(1) -> "Yesterday"
+    else -> date.format(dailyFormatter)
 }
 
-private fun formatMonthlyHeader(calendar: Calendar): String {
-    val monthFormat = SimpleDateFormat("MMMM yyyy", Locale.getDefault())
-    return monthFormat.format(calendar.time)
-}
-
-private fun isSameDay(cal1: Calendar, cal2: Calendar): Boolean {
-    return cal1.get(Calendar.YEAR) == cal2.get(Calendar.YEAR) &&
-           cal1.get(Calendar.DAY_OF_YEAR) == cal2.get(Calendar.DAY_OF_YEAR)
-}
+private fun formatMonthlyHeader(month: YearMonth): String = month.format(monthlyFormatter)
 
 fun List<MediaDescriptor.Content>.groupByDate(): Map<String, List<MediaDescriptor.Content>> {
-    val dailyGroups = mutableMapOf<String, MutableList<MediaDescriptor.Content>>()
-    val calendar = Calendar.getInstance()
-    
-    forEach { media ->
-        calendar.timeInMillis = media.dateAdded
-        val key = formatDailyHeader(calendar)
-        dailyGroups.getOrPut(key) { mutableListOf() }.add(media)
-    }
-    
-    return dailyGroups.toSortedMap(Comparator<String> { key1, key2 ->
-        val value1 = when (key1) {
-            "Today" -> Long.MAX_VALUE
-            "Yesterday" -> Long.MAX_VALUE - 1
-            else -> {
-                try {
-                    val dateFormat = SimpleDateFormat("MMMM d, yyyy", Locale.getDefault())
-                    dateFormat.parse(key1)?.time ?: 0L
-                } catch (e: Exception) {
-                    0L
-                }
-            }
-        }
-        val value2 = when (key2) {
-            "Today" -> Long.MAX_VALUE
-            "Yesterday" -> Long.MAX_VALUE - 1
-            else -> {
-                try {
-                    val dateFormat = SimpleDateFormat("MMMM d, yyyy", Locale.getDefault())
-                    dateFormat.parse(key2)?.time ?: 0L
-                } catch (e: Exception) {
-                    0L
-                }
-            }
-        }
-        value2.compareTo(value1)
-    })
+    val today = LocalDate.now()
+    return groupAndSort(
+        keyFor = { it.dateAdded.secondsToLocalDate() },
+        labelFor = { date -> formatDailyHeader(date, today) }
+    )
 }
 
-fun List<MediaDescriptor.Content>.groupByMonth(): Map<String, List<MediaDescriptor.Content>> {
-    val monthlyGroups = mutableMapOf<String, MutableList<MediaDescriptor.Content>>()
-    val calendar = Calendar.getInstance()
-    
-    forEach { media ->
-        calendar.timeInMillis = media.dateAdded
-        val key = formatMonthlyHeader(calendar)
-        monthlyGroups.getOrPut(key) { mutableListOf() }.add(media)
+fun List<MediaDescriptor.Content>.groupByMonth(): Map<String, List<MediaDescriptor.Content>> =
+    groupAndSort(
+        keyFor = { YearMonth.from(it.dateAdded.secondsToLocalDate()) },
+        labelFor = { it.format(monthlyFormatter) }
+    )
+
+/**
+ * Group items, then sort group keys by max [MediaDescriptor.Content.dateAdded] descending —
+ * preserves chronology without re-parsing formatted labels.
+ * Returns a [LinkedHashMap] so iteration order matches sort order.
+ */
+private inline fun <K : Comparable<K>> List<MediaDescriptor.Content>.groupAndSort(
+    keyFor: (MediaDescriptor.Content) -> K,
+    labelFor: (K) -> String
+): Map<String, List<MediaDescriptor.Content>> {
+    if (isEmpty()) return emptyMap()
+    val groups = LinkedHashMap<K, MutableList<MediaDescriptor.Content>>()
+    for (item in this) {
+        groups.getOrPut(keyFor(item)) { mutableListOf() }.add(item)
     }
-    
-    return monthlyGroups.toSortedMap(Comparator<String> { key1, key2 ->
-        val value1 = try {
-            val monthFormat = SimpleDateFormat("MMMM yyyy", Locale.getDefault())
-            monthFormat.parse(key1)?.time ?: 0L
-        } catch (e: Exception) {
-            0L
-        }
-        val value2 = try {
-            val monthFormat = SimpleDateFormat("MMMM yyyy", Locale.getDefault())
-            monthFormat.parse(key2)?.time ?: 0L
-        } catch (e: Exception) {
-            0L
-        }
-        value2.compareTo(value1)
-    })
+    return groups.entries
+        .sortedByDescending { it.key }
+        .associateTo(LinkedHashMap(groups.size)) { (key, items) -> labelFor(key) to items }
 }
 
-fun getSectionCountString(count: Int): String {
-    return when (count) {
-        0 -> "No items"
-        1 -> "1 item"
-        else -> "$count items"
-    }
+fun getSectionCountString(count: Int): String = when (count) {
+    0 -> "No items"
+    1 -> "1 item"
+    else -> "$count items"
 }

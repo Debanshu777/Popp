@@ -4,8 +4,6 @@ import android.annotation.SuppressLint
 import androidx.annotation.OptIn
 import androidx.camera.compose.CameraXViewfinder
 import androidx.camera.core.ExperimentalZeroShutterLag
-import androidx.camera.core.TorchState
-import androidx.camera.core.ZoomState
 import androidx.camera.video.Recording
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,7 +20,6 @@ import androidx.compose.material.icons.filled.Collections
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.PhotoCamera
-import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.outlined.Circle
@@ -39,7 +36,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedIconButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SecondaryTabRow
-import androidx.compose.material3.Shapes
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Tab
@@ -61,7 +57,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
-import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
 
@@ -74,38 +69,20 @@ fun CameraScreen(
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
 
+    val uiState by viewModel.uiState.collectAsState()
     val surfaceRequest by viewModel.surfaceRequest.collectAsState()
-    val useFront by viewModel.useFront.collectAsState()
     val activeRecording by viewModel.activeRecording.collectAsState()
-    val selectedMode by viewModel.selectedMode.collectAsState()
-    val flashEnabled by viewModel.flashEnabled.collectAsState()
-    val currentZoom by viewModel.currentZoom.collectAsState()
-    val hasFlashUnit by viewModel.hasFlashUnit.collectAsState()
-    val camera by viewModel.camera.collectAsState()
-
-    LaunchedEffect(camera, lifecycleOwner) {
-        camera?.cameraInfo?.let { cameraInfo ->
-            val torchObserver = Observer<Int> { torchState ->
-                viewModel.updateFlashState(torchState == TorchState.ON)
-            }
-            val zoomObserver = Observer<ZoomState> { zoomState ->
-                viewModel.updateZoomState(zoomState.zoomRatio)
-            }
-            
-            cameraInfo.torchState.observe(lifecycleOwner, torchObserver)
-            cameraInfo.zoomState.observe(lifecycleOwner, zoomObserver)
-        }
-    }
 
     val snackbarHostState = remember { SnackbarHostState() }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(viewModel) {
         viewModel.snackbarMessage.collect { message ->
             snackbarHostState.showSnackbar(message)
         }
     }
 
-    LifecycleStartEffect(useFront) {
+    // Re-bind whenever the lens or mode changes (Dual <-> single).
+    LifecycleStartEffect(uiState.useFront, uiState.selectedMode) {
         viewModel.startCamera(lifecycleOwner)
         onStopOrDispose {
             viewModel.stopCamera()
@@ -113,30 +90,28 @@ fun CameraScreen(
     }
 
     Scaffold(
-        snackbarHost = {
-            SnackbarHost(
-                hostState = snackbarHostState
-            )
-        },
-        topBar = {
-            PoppAppBar(onNavigateToGallery)
-        },
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        topBar = { PoppAppBar(onNavigateToGallery) },
         bottomBar = {
             ModeSelectorRow(
-                selectedMode = selectedMode,
+                selectedMode = uiState.selectedMode,
+                isDualSupported = uiState.isConcurrentCameraSupported,
                 activeRecording = activeRecording,
-                onModeSelected = { viewModel.setMode(it) },
+                onModeSelected = viewModel::setMode,
                 toggleCamera = viewModel::toggleCamera,
                 capturePhoto = viewModel::capturePhoto,
                 toggleRecording = viewModel::toggleRecording,
                 toggleFlash = viewModel::toggleFlash,
                 cycleZoom = viewModel::cycleZoom,
-                flashEnabled = flashEnabled,
-                currentZoom = currentZoom,
-                hasFlashUnit = hasFlashUnit
+                flashEnabled = uiState.flashEnabled,
+                currentZoom = uiState.currentZoom,
+                hasFlashUnit = uiState.hasFlashUnit
             )
         }
     ) { _ ->
+        // In Dual mode CameraX composites both cameras into this single Preview surface
+        // (driven by per-config CompositionSettings). No separate front PiP composable —
+        // the PiP region is rendered by CameraX into the same texture.
         surfaceRequest?.let { request ->
             CameraXViewfinder(
                 surfaceRequest = request,
@@ -174,6 +149,7 @@ private fun PoppAppBar(onNavigateToGallery: () -> Unit) {
 @Composable
 private fun ModeSelectorRow(
     selectedMode: CameraMode,
+    isDualSupported: Boolean,
     activeRecording: Recording?,
     onModeSelected: (CameraMode) -> Unit,
     toggleCamera: () -> Unit,
@@ -185,8 +161,14 @@ private fun ModeSelectorRow(
     currentZoom: Float,
     hasFlashUnit: Boolean
 ) {
-    val modes = listOf(CameraMode.Video, CameraMode.Photo, CameraMode.Duel)
-    val selectedTabIndex = modes.indexOf(selectedMode)
+    val modes = remember(isDualSupported) {
+        buildList {
+            add(CameraMode.Video)
+            add(CameraMode.Photo)
+            if (isDualSupported) add(CameraMode.Dual)
+        }
+    }
+    val selectedTabIndex = modes.indexOf(selectedMode).coerceAtLeast(0)
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally
@@ -199,7 +181,7 @@ private fun ModeSelectorRow(
                     onClick = {
                         when (selectedMode) {
                             CameraMode.Photo -> capturePhoto()
-                            CameraMode.Video, CameraMode.Duel -> toggleRecording()
+                            CameraMode.Video, CameraMode.Dual -> toggleRecording()
                         }
                     },
                 ) {

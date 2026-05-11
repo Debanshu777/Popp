@@ -10,6 +10,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
@@ -25,15 +26,16 @@ fun MediaGridSection(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val columns = 3
-    
+    val columns = COLUMNS
+    val rows = remember(mediaList) { mediaList.chunked(columns) }
+
     Column(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 4.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        mediaList.chunked(columns).forEach { rowItems ->
+        rows.forEach { rowItems ->
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
@@ -51,7 +53,7 @@ fun MediaGridSection(
                         modifier = Modifier.weight(1f)
                     )
                 }
-                // Fill remaining space if row has fewer than 3 items
+                // Fill remaining space if row has fewer than [columns] items
                 repeat(columns - rowItems.size) {
                     Spacer(modifier = Modifier.weight(1f))
                 }
@@ -59,6 +61,8 @@ fun MediaGridSection(
         }
     }
 }
+
+private const val COLUMNS = 3
 
 @Composable
 private fun MediaThumbnail(
