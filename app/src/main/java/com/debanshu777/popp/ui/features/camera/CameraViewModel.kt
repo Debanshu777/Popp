@@ -109,11 +109,12 @@ class CameraViewModel @Inject constructor(
                 cameraProvider = provider
                 provider.unbindAll()
 
-                val mode = _uiState.value.selectedMode
-                if (mode == CameraMode.Dual && canBindConcurrentCameras(provider)) {
+                val state = _uiState.value
+                val wantsDual = state.selectedMode == CameraMode.Video && state.useDualCamera
+                if (wantsDual && canBindConcurrentCameras(provider)) {
                     bindDual(provider, lifecycleOwner)
                 } else {
-                    if (mode == CameraMode.Dual) {
+                    if (wantsDual) {
                         _snackbarMessage.trySend("Dual camera not supported on this device")
                     }
                     bindSingle(provider, lifecycleOwner)
@@ -191,19 +192,26 @@ class CameraViewModel @Inject constructor(
             .addUseCase(videoCaptureUseCase)
             .build()
 
-        // Primary (back) fills the composite frame.
-        val backComposition = CompositionSettings.Builder()
+        // Fill composition — primary camera renders into entire frame.
+        val fillComposition = CompositionSettings.Builder()
             .setAlpha(1f)
             .setOffset(0f, 0f)
             .setScale(1f, 1f)
             .build()
-        // Secondary (front) PiP — top-right, ~1/3 size. Coords normalized: x/y in [-1,1]
-        // from frame center; scale in [0,1].
-        val frontComposition = CompositionSettings.Builder()
+        // PiP composition — secondary camera in top-right, ~1/3 size. Coords normalized:
+        // x/y in [-1,1] from frame center; scale in [0,1].
+        val pipComposition = CompositionSettings.Builder()
             .setAlpha(1f)
             .setOffset(2 / 3f - 0.1f, -2 / 3f + 0.1f)
             .setScale(1 / 3f, 1 / 3f)
             .build()
+
+        // Selector order stays stable across swaps so CameraX's concurrent session keeps
+        // the same physical-camera→encoder mapping. Only the per-config composition flips,
+        // which CameraX honors in BOTH the Preview surface and the VideoCapture encoder.
+        val backPrimary = _uiState.value.dualBackPrimary
+        val backComposition = if (backPrimary) fillComposition else pipComposition
+        val frontComposition = if (backPrimary) pipComposition else fillComposition
 
         val backConfig = ConcurrentCamera.SingleCameraConfig(
             CameraSelector.DEFAULT_BACK_CAMERA,
@@ -219,9 +227,14 @@ class CameraViewModel @Inject constructor(
         )
 
         val concurrent = provider.bindToLifecycle(listOf(backConfig, frontConfig))
-        // Track back camera (primary) for flash/zoom + recording.
+        // Track whichever camera is currently primary for flash/zoom.
+        val primaryFacing = if (backPrimary) {
+            CameraSelector.LENS_FACING_BACK
+        } else {
+            CameraSelector.LENS_FACING_FRONT
+        }
         val primary = concurrent.cameras.firstOrNull {
-            it.cameraInfo.lensFacing == CameraSelector.LENS_FACING_BACK
+            it.cameraInfo.lensFacing == primaryFacing
         } ?: concurrent.cameras.first()
         camera = primary
         imageCapture = null
@@ -279,8 +292,18 @@ class CameraViewModel @Inject constructor(
     }
 
     fun toggleCamera() {
-        // No-op in dual mode — both cameras are already bound. Future: swap primary/secondary.
-        if (_uiState.value.selectedMode == CameraMode.Dual) return
+        // Dual active: swap primary/PiP instead of changing single-cam lens.
+        if (_uiState.value.useDualCamera) {
+            // Active Recording is bound to current videoCapture+recorder. Rebind would create
+            // a new videoCapture but old recording keeps writing the previous composition,
+            // so the saved file wouldn't reflect the swap. Block until stopped.
+            if (_activeRecording.value != null) {
+                _snackbarMessage.trySend("Stop recording before swapping cameras")
+                return
+            }
+            _uiState.update { it.copy(dualBackPrimary = !it.dualBackPrimary) }
+            return
+        }
         _uiState.update { it.copy(useFront = !it.useFront) }
     }
 
@@ -304,7 +327,26 @@ class CameraViewModel @Inject constructor(
     }
 
     fun setMode(mode: CameraMode) {
-        _uiState.update { it.copy(selectedMode = mode) }
+        _uiState.update {
+            // Reset dual toggle when leaving Video — avoids stale state on re-entry.
+            if (mode != CameraMode.Video && it.useDualCamera) {
+                it.copy(selectedMode = mode, useDualCamera = false)
+            } else {
+                it.copy(selectedMode = mode)
+            }
+        }
+    }
+
+    fun toggleDualCamera() {
+        if (_activeRecording.value != null) {
+            _snackbarMessage.trySend("Stop recording before toggling dual camera")
+            return
+        }
+        if (!_uiState.value.isConcurrentCameraSupported) {
+            _snackbarMessage.trySend("Dual camera not supported on this device")
+            return
+        }
+        _uiState.update { it.copy(useDualCamera = !it.useDualCamera) }
     }
 
     fun capturePhoto() {

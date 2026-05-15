@@ -20,7 +20,9 @@ import androidx.compose.material.icons.filled.Collections
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.PictureInPicture
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.outlined.Circle
 import androidx.compose.material3.Badge
@@ -35,10 +37,11 @@ import androidx.compose.material3.MaterialShapes.Companion.Cookie12Sided
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedIconButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SecondaryTabRow
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -53,7 +56,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -81,8 +83,10 @@ fun CameraScreen(
         }
     }
 
-    // Re-bind whenever the lens or mode changes (Dual <-> single).
-    LifecycleStartEffect(uiState.useFront, uiState.selectedMode) {
+    // Re-bind only when bindings actually change (lens facing, dual flag, dual primary swap).
+    // Photo/Video toggle does NOT rebind — bindSingle binds both ImageCapture + VideoCapture,
+    // so the same surface serves both. Switching modes is pure UI state.
+    LifecycleStartEffect(uiState.useFront, uiState.useDualCamera, uiState.dualBackPrimary) {
         viewModel.startCamera(lifecycleOwner)
         onStopOrDispose {
             viewModel.stopCamera()
@@ -96,6 +100,7 @@ fun CameraScreen(
             ModeSelectorRow(
                 selectedMode = uiState.selectedMode,
                 isDualSupported = uiState.isConcurrentCameraSupported,
+                useDualCamera = uiState.useDualCamera,
                 activeRecording = activeRecording,
                 onModeSelected = viewModel::setMode,
                 toggleCamera = viewModel::toggleCamera,
@@ -103,6 +108,7 @@ fun CameraScreen(
                 toggleRecording = viewModel::toggleRecording,
                 toggleFlash = viewModel::toggleFlash,
                 cycleZoom = viewModel::cycleZoom,
+                toggleDualCamera = viewModel::toggleDualCamera,
                 flashEnabled = uiState.flashEnabled,
                 currentZoom = uiState.currentZoom,
                 hasFlashUnit = uiState.hasFlashUnit
@@ -150,6 +156,7 @@ private fun PoppAppBar(onNavigateToGallery: () -> Unit) {
 private fun ModeSelectorRow(
     selectedMode: CameraMode,
     isDualSupported: Boolean,
+    useDualCamera: Boolean,
     activeRecording: Recording?,
     onModeSelected: (CameraMode) -> Unit,
     toggleCamera: () -> Unit,
@@ -157,18 +164,12 @@ private fun ModeSelectorRow(
     toggleRecording: () -> Unit,
     toggleFlash: () -> Unit,
     cycleZoom: () -> Unit,
+    toggleDualCamera: () -> Unit,
     flashEnabled: Boolean,
     currentZoom: Float,
     hasFlashUnit: Boolean
 ) {
-    val modes = remember(isDualSupported) {
-        buildList {
-            add(CameraMode.Video)
-            add(CameraMode.Photo)
-            if (isDualSupported) add(CameraMode.Dual)
-        }
-    }
-    val selectedTabIndex = modes.indexOf(selectedMode).coerceAtLeast(0)
+    val modes = remember { listOf(CameraMode.Photo, CameraMode.Video) }
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.CenterHorizontally
@@ -181,7 +182,7 @@ private fun ModeSelectorRow(
                     onClick = {
                         when (selectedMode) {
                             CameraMode.Photo -> capturePhoto()
-                            CameraMode.Video, CameraMode.Dual -> toggleRecording()
+                            CameraMode.Video -> toggleRecording()
                         }
                     },
                 ) {
@@ -215,6 +216,17 @@ private fun ModeSelectorRow(
                 isDefault = currentZoom == 1.0f
             )
 
+            if (selectedMode == CameraMode.Video && isDualSupported) {
+                IconButtonWithBadge(
+                    onClick = { toggleDualCamera() },
+                    icon = Icons.Default.PictureInPicture,
+                    contentDescription = "Toggle Dual Camera",
+                    showBadge = useDualCamera,
+                    badgeText = "ON",
+                    isDefault = !useDualCamera
+                )
+            }
+
             FilledIconButton(
                 onClick = { toggleCamera() }
             ) {
@@ -225,24 +237,19 @@ private fun ModeSelectorRow(
             }
         }
         Spacer(modifier = Modifier.height(16.dp))
-        SecondaryTabRow(
-            selectedTabIndex = selectedTabIndex,
-            divider = {}
-        ) {
+        SingleChoiceSegmentedButtonRow {
             modes.forEachIndexed { index, mode ->
-                Tab(
-                    selected = selectedTabIndex == index,
+                SegmentedButton(
+                    selected = mode == selectedMode,
                     onClick = { onModeSelected(mode) },
-                    enabled = true,
-                    text = {
-                        Text(
-                            mode.name,
-                            fontWeight = if (selectedTabIndex == index) FontWeight.Bold else FontWeight.Normal
+                    shape = SegmentedButtonDefaults.itemShape(index = index, count = modes.size),
+                    icon = {
+                        Icon(
+                            imageVector = if (mode == CameraMode.Photo) Icons.Default.PhotoCamera else Icons.Default.Videocam,
+                            contentDescription = null
                         )
                     },
-                    selectedContentColor = MaterialTheme.colorScheme.primary,
-                    unselectedContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    interactionSource = null
+                    label = { Text(mode.name) }
                 )
             }
         }

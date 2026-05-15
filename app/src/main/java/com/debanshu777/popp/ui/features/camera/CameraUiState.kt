@@ -8,6 +8,10 @@ package com.debanshu777.popp.ui.features.camera
 data class CameraUiState(
     val useFront: Boolean = false,
     val selectedMode: CameraMode = CameraMode.Photo,
+    /** User-driven dual-camera toggle. Only meaningful when [selectedMode] == [CameraMode.Video]. */
+    val useDualCamera: Boolean = false,
+    /** When dual is active: true = back fills frame + front in PiP; false = swapped. */
+    val dualBackPrimary: Boolean = true,
     val flashEnabled: Boolean = false,
     val currentZoom: Float = 1.0f,
     val availableZoomLevels: List<Float> = listOf(1.0f),
