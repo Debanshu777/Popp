@@ -381,10 +381,18 @@ class CameraViewModel @Inject constructor(
     }
 
     fun setMode(mode: CameraMode) {
+        // Hard-stop any in-flight dual recording when leaving Video — UI no longer surfaces
+        // the recording controls and we don't want a phantom encoder running.
+        if (mode != CameraMode.Video) {
+            dualEncoder?.let {
+                try { it.stop() } catch (_: Exception) {}
+            }
+            dualEncoder = null
+        }
         _uiState.update {
             // Reset dual toggle when leaving Video — avoids stale state on re-entry.
             if (mode != CameraMode.Video && it.useDualCamera) {
-                it.copy(selectedMode = mode, useDualCamera = false)
+                it.copy(selectedMode = mode, useDualCamera = false, isRecording = false)
             } else {
                 it.copy(selectedMode = mode)
             }
@@ -392,7 +400,7 @@ class CameraViewModel @Inject constructor(
     }
 
     fun toggleDualCamera() {
-        if (_activeRecording.value != null) {
+        if (_activeRecording.value != null || dualEncoder != null) {
             _snackbarMessage.trySend("Stop recording before toggling dual camera")
             return
         }
@@ -528,6 +536,12 @@ class CameraViewModel @Inject constructor(
 
     override fun onCleared() {
         super.onCleared()
+        // Stop dual encoder first so the muxer finalizes BEFORE the renderer (which owns the
+        // encoder eglSurface) is torn down. Otherwise the MP4 may be left without a moov atom.
+        dualEncoder?.let {
+            try { it.stop() } catch (_: Exception) {}
+        }
+        dualEncoder = null
         stopCamera()
         _activeRecording.value?.let { recording ->
             try {
