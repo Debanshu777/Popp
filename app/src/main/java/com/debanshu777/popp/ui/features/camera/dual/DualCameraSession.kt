@@ -125,6 +125,16 @@ class DualCameraSession {
 
     fun isBackPrimary(): Boolean = renderer.backPrimary
 
+    /**
+     * Display rotation in degrees (0/90/180/270). Camera sensors are landscape natively;
+     * pass the device rotation so the renderer rotates the preview UV coords to upright.
+     * Encoder output stays sensor-native landscape — orientationHint on the muxer rotates
+     * on playback.
+     */
+    fun setDisplayRotationDegrees(degrees: Int) {
+        renderer.displayRotationDegrees = degrees
+    }
+
     fun onSurfaceSizeChanged(width: Int, height: Int) {
         renderer.onSurfaceSizeChanged(width, height)
     }

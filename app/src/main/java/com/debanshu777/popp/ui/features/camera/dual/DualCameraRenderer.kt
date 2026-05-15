@@ -46,6 +46,15 @@ class DualCameraRenderer {
     @Volatile
     var backPrimary: Boolean = true
 
+    /**
+     * Display rotation in degrees (0/90/180/270). Camera sensor is landscape natively;
+     * when device is portrait we rotate the preview UV coords by this angle so the user
+     * sees an upright frame. Encoder is unaffected — it stays sensor-native landscape and
+     * the MP4 muxer's orientationHint tells players to rotate on playback.
+     */
+    @Volatile
+    var displayRotationDegrees: Int = 0
+
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglConfig: EGLConfig? = null
@@ -80,9 +89,12 @@ class DualCameraRenderer {
         .asFloatBuffer()
         .apply { put(TEX_COORDS); position(0) }
 
-    private val identityMvp = FloatArray(16).apply { Matrix.setIdentityM(this, 0) }
-    private val pipMvp = FloatArray(16)
     private val texMatrix = FloatArray(16)
+    private val tmpMatrix = FloatArray(16)
+
+    /** Camera native buffer size (sensor). Used for aspect-correct viewport math. */
+    private val cameraBufferWidth = 1280
+    private val cameraBufferHeight = 720
 
     private var backTexId = 0
     private var frontTexId = 0
@@ -98,6 +110,10 @@ class DualCameraRenderer {
     @Volatile
     private var released = false
 
+    /** First frame timestamp ns; used to rebase camera SurfaceTexture timestamps to start at 0. */
+    @Volatile
+    private var firstFrameTimestampNs: Long = -1L
+
     /** Initialize EGL + GL state. Must be called before [surfaceTextureFor] / draws. */
     fun init(outputSurface: Surface, width: Int, height: Int, onReady: () -> Unit) {
         post {
@@ -107,7 +123,6 @@ class DualCameraRenderer {
                 setupTextures()
                 viewportWidth = width
                 viewportHeight = height
-                computePipMvp()
                 onReady()
             } catch (e: Exception) {
                 Log.e(TAG, "init failed", e)
@@ -147,6 +162,8 @@ class DualCameraRenderer {
             encoderInputSurface = surface
             encoderWidth = width
             encoderHeight = height
+            // Reset PTS baseline so the first encoded frame is at timestamp 0.
+            firstFrameTimestampNs = -1L
             if (surface != null && eglConfig != null) {
                 val attribs = intArrayOf(EGL14.EGL_NONE)
                 encoderSurface = EGL14.eglCreateWindowSurface(
@@ -302,7 +319,6 @@ class DualCameraRenderer {
         val backST = backSurfaceTexture ?: return
         val frontST = frontSurfaceTexture ?: return
 
-        // Pull latest frames; updateTexImage is required even if we won't draw it this pass.
         try {
             backST.updateTexImage()
             frontST.updateTexImage()
@@ -311,20 +327,49 @@ class DualCameraRenderer {
             return
         }
 
-        // Use back's frame timestamp as PTS for encoder (close enough; both feeds are <1ms apart
-        // in steady-state).
-        val frameTimestampNs = backST.timestamp
+        val rawFrameTs = backST.timestamp
+        // Rebase: encoder PTS must start near zero, not at boot-time ns (~10^14).
+        if (encoderSurface != EGL14.EGL_NO_SURFACE && firstFrameTimestampNs < 0L) {
+            firstFrameTimestampNs = rawFrameTs
+        }
+        val encoderPtsNs = if (firstFrameTimestampNs > 0L) {
+            (rawFrameTs - firstFrameTimestampNs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
 
-        // Draw to preview eglSurface.
-        drawToSurface(previewSurface, viewportWidth, viewportHeight, frameTimestampNs)
+        // Preview: portrait viewport. Apply rotation so portrait device shows upright frame.
+        drawToSurface(
+            target = previewSurface,
+            width = viewportWidth,
+            height = viewportHeight,
+            rotationDegrees = displayRotationDegrees,
+            isPreview = true,
+            presentationTimeNs = 0L
+        )
 
-        // If recording, draw the SAME composite to the encoder eglSurface.
+        // Encoder: stay sensor-native landscape (1280×720). orientationHint on the muxer
+        // tells the player to rotate.
         if (encoderSurface != EGL14.EGL_NO_SURFACE) {
-            drawToSurface(encoderSurface, encoderWidth, encoderHeight, frameTimestampNs)
+            drawToSurface(
+                target = encoderSurface,
+                width = encoderWidth,
+                height = encoderHeight,
+                rotationDegrees = 0,
+                isPreview = false,
+                presentationTimeNs = encoderPtsNs
+            )
         }
     }
 
-    private fun drawToSurface(target: EGLSurface, width: Int, height: Int, presentationTimeNs: Long) {
+    private fun drawToSurface(
+        target: EGLSurface,
+        width: Int,
+        height: Int,
+        rotationDegrees: Int,
+        isPreview: Boolean,
+        presentationTimeNs: Long
+    ) {
         if (!EGL14.eglMakeCurrent(eglDisplay, target, target, eglContext)) {
             Log.w(TAG, "eglMakeCurrent failed")
             return
@@ -341,17 +386,79 @@ class DualCameraRenderer {
         val (primaryTexId, primaryST) = if (backPrim) backTexId to backST else frontTexId to frontST
         val (secondaryTexId, secondaryST) = if (backPrim) frontTexId to frontST else backTexId to backST
 
+        // Build a per-frame MVP that:
+        //   - rotates the unit quad by rotationDegrees so portrait preview is upright
+        //   - center-crops camera buffer (landscape) to viewport (portrait or landscape)
+        //     so we don't see stretching or letterbox bars
+        val fillMvp = buildAspectMvp(width, height, rotationDegrees, scale = 1f, offsetX = 0f, offsetY = 0f)
+
         primaryST.getTransformMatrix(texMatrix)
-        drawQuad(primaryTexId, identityMvp, texMatrix)
+        drawQuad(primaryTexId, fillMvp, texMatrix)
+
+        // PiP: same rotation/aspect handling, then translate+scale into the corner.
+        // Compute PiP MVP by composing offset+scale onto the aspect-corrected MVP.
+        val pipMvpComposed = buildAspectMvp(
+            width, height, rotationDegrees,
+            scale = 1f / 3f,
+            offsetX = 2f / 3f - 0.1f,
+            offsetY = 2f / 3f - 0.1f
+        )
 
         secondaryST.getTransformMatrix(texMatrix)
-        drawQuad(secondaryTexId, pipMvp, texMatrix)
+        drawQuad(secondaryTexId, pipMvpComposed, texMatrix)
 
-        // PTS only matters for encoder surface — preview ignores it.
-        if (target == encoderSurface) {
+        if (!isPreview) {
             EGLExt.eglPresentationTimeANDROID(eglDisplay, target, presentationTimeNs)
         }
         EGL14.eglSwapBuffers(eglDisplay, target)
+    }
+
+    /**
+     * Build an MVP matrix that:
+     *  1. Translates to (offsetX, offsetY) in clip space
+     *  2. Scales by `scale`
+     *  3. Rotates by rotationDegrees around Z
+     *  4. Pre-corrects for camera-buffer-aspect vs viewport-aspect mismatch (center-crop)
+     *
+     * Order of multiplication matters: T * S * R * AspectCorrection applied to the unit quad.
+     */
+    private fun buildAspectMvp(
+        viewportW: Int,
+        viewportH: Int,
+        rotationDegrees: Int,
+        scale: Float,
+        offsetX: Float,
+        offsetY: Float
+    ): FloatArray {
+        // After rotation by rotationDegrees, the camera buffer's effective dims (as seen on
+        // screen) flip when rotation is 90 or 270. We need to compute aspect after rotation.
+        val rotated = rotationDegrees == 90 || rotationDegrees == 270
+        val effectiveBufW = if (rotated) cameraBufferHeight.toFloat() else cameraBufferWidth.toFloat()
+        val effectiveBufH = if (rotated) cameraBufferWidth.toFloat() else cameraBufferHeight.toFloat()
+
+        val viewportAspect = viewportW.toFloat() / viewportH.toFloat()
+        val bufAspect = effectiveBufW / effectiveBufH
+
+        // Center-crop: scale up the smaller dimension so the buffer covers the viewport.
+        // Then GL clipping discards the overflow.
+        var sx = 1f
+        var sy = 1f
+        if (bufAspect > viewportAspect) {
+            // buffer wider than viewport — scale x up so height fits
+            sx = bufAspect / viewportAspect
+        } else {
+            // buffer taller than viewport — scale y up so width fits
+            sy = viewportAspect / bufAspect
+        }
+
+        val mvp = FloatArray(16)
+        Matrix.setIdentityM(mvp, 0)
+        // Order: M = T * S * R * Crop
+        Matrix.translateM(mvp, 0, offsetX, offsetY, 0f)
+        Matrix.scaleM(mvp, 0, scale, scale, 1f)
+        Matrix.rotateM(mvp, 0, rotationDegrees.toFloat(), 0f, 0f, 1f)
+        Matrix.scaleM(mvp, 0, sx, sy, 1f)
+        return mvp
     }
 
     private fun drawQuad(texId: Int, mvp: FloatArray, tex: FloatArray) {
@@ -370,16 +477,6 @@ class DualCameraRenderer {
         GLES20.glVertexAttribPointer(aTexCoordLoc, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer)
 
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-    }
-
-    private fun computePipMvp() {
-        // Match existing CompositionSettings PiP layout:
-        // offset = (2/3 - 0.1, -2/3 + 0.1) in [-1,1] center-origin coords
-        // scale  = (1/3, 1/3)
-        // GL clip space y is positive-up — same convention as CameraX offset, so signs match.
-        Matrix.setIdentityM(pipMvp, 0)
-        Matrix.translateM(pipMvp, 0, 2f / 3f - 0.1f, 2f / 3f - 0.1f, 0f)
-        Matrix.scaleM(pipMvp, 0, 1f / 3f, 1f / 3f, 1f)
     }
 }
 

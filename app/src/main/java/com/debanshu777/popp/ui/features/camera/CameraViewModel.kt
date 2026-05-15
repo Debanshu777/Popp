@@ -169,6 +169,10 @@ class CameraViewModel @Inject constructor(
         val session = DualCameraSession()
         dualSession = session
         try {
+            // Camera sensors are mounted landscape; rotate UV by display→sensor delta so
+            // portrait preview shows upright frames. For a portrait device (ROTATION_0) and
+            // a back-cam mounted at 90° sensor orientation, that's a 90° rotation.
+            session.setDisplayRotationDegrees(displayRotationToSensorDeltaDegrees())
             session.start(
                 provider = provider,
                 lifecycleOwner = lifecycleOwner,
@@ -192,6 +196,25 @@ class CameraViewModel @Inject constructor(
             session.stop(provider)
             dualSession = null
             bindSingle(provider, lifecycleOwner)
+        }
+    }
+
+    /**
+     * Returns degrees the camera buffer must be rotated to appear upright on the device.
+     * For a back camera mounted at 90° sensor orientation on a portrait device:
+     *   ROTATION_0   → 90  (rotate camera 90° CW to make landscape buffer portrait)
+     *   ROTATION_90  → 0   (device landscape matches sensor)
+     *   ROTATION_180 → 270
+     *   ROTATION_270 → 180
+     */
+    private fun displayRotationToSensorDeltaDegrees(): Int {
+        val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        return when (windowManager.defaultDisplay.rotation) {
+            Surface.ROTATION_0 -> 90
+            Surface.ROTATION_90 -> 0
+            Surface.ROTATION_180 -> 270
+            Surface.ROTATION_270 -> 180
+            else -> 90
         }
     }
 
