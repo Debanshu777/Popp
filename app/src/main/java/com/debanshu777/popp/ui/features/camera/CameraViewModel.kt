@@ -13,15 +13,12 @@ import androidx.annotation.RequiresPermission
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
-import androidx.camera.core.CompositionSettings
-import androidx.camera.core.ConcurrentCamera
 import androidx.camera.core.ExperimentalZeroShutterLag
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.core.SurfaceRequest
 import androidx.camera.core.TorchState
-import androidx.camera.core.UseCaseGroup
 import androidx.camera.core.ZoomState
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.lifecycle.awaitInstance
@@ -37,6 +34,7 @@ import androidx.lifecycle.Observer
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.debanshu777.popp.data.media.MediaConstants
+import com.debanshu777.popp.ui.features.camera.dual.DualCameraSession
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
@@ -46,6 +44,8 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -77,12 +77,32 @@ class CameraViewModel @Inject constructor(
     private val _snackbarMessage = Channel<String>(Channel.CONFLATED)
     val snackbarMessage = _snackbarMessage.receiveAsFlow()
 
+    /**
+     * Holder for the dual-mode preview SurfaceView's Surface. Compose pushes here when the
+     * SurfaceView surfaceChanged fires; ViewModel observes and triggers GL bind.
+     */
+    private data class DualPreviewTarget(val surface: Surface, val width: Int, val height: Int)
+    private val _dualPreviewTarget = MutableStateFlow<DualPreviewTarget?>(null)
+
+    fun onDualPreviewSurfaceReady(surface: Surface, width: Int, height: Int) {
+        _dualPreviewTarget.value = DualPreviewTarget(surface, width, height)
+    }
+
+    fun onDualPreviewSurfaceChanged(width: Int, height: Int) {
+        dualSession?.onSurfaceSizeChanged(width, height)
+    }
+
+    fun onDualPreviewSurfaceDestroyed() {
+        _dualPreviewTarget.value = null
+    }
+
     // Hardware handles — kept private; not UI state.
     private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
     private var videoCapture: VideoCapture<Recorder>? = null
     private var cameraProvider: ProcessCameraProvider? = null
     private var cameraJob: Job? = null
+    private var dualSession: DualCameraSession? = null
 
     private val torchObserver = Observer<Int> { torchState ->
         _uiState.update { it.copy(flashEnabled = torchState == TorchState.ON) }
@@ -108,11 +128,12 @@ class CameraViewModel @Inject constructor(
                 val provider = ProcessCameraProvider.awaitInstance(context)
                 cameraProvider = provider
                 provider.unbindAll()
+                releaseDualSession()
 
                 val state = _uiState.value
                 val wantsDual = state.selectedMode == CameraMode.Video && state.useDualCamera
                 if (wantsDual && canBindConcurrentCameras(provider)) {
-                    bindDual(provider, lifecycleOwner)
+                    bindDualGl(provider, lifecycleOwner)
                 } else {
                     if (wantsDual) {
                         _snackbarMessage.trySend("Dual camera not supported on this device")
@@ -124,6 +145,51 @@ class CameraViewModel @Inject constructor(
                 clearCameraHandles()
                 _snackbarMessage.trySend("Failed to start camera")
             }
+        }
+    }
+
+    /**
+     * Dual mode: wait for the SurfaceView to deliver its Surface, then init GL renderer +
+     * bind back/front Preview use cases as **two independent** bindToLifecycle calls (no
+     * ConcurrentCamera). Composition is handled in our [DualCameraSession]'s GL pipeline.
+     */
+    private suspend fun bindDualGl(
+        provider: ProcessCameraProvider,
+        lifecycleOwner: LifecycleOwner
+    ) {
+        val target = _dualPreviewTarget.value
+            ?: run {
+                // Wait once for first surface arrival. Compose will populate after first frame.
+                _dualPreviewTarget
+                    .filterNotNull()
+                    .first()
+            }
+        val session = DualCameraSession()
+        dualSession = session
+        try {
+            session.start(
+                provider = provider,
+                lifecycleOwner = lifecycleOwner,
+                outputSurface = target.surface,
+                width = target.width,
+                height = target.height,
+                onPrimaryChanged = {
+                    val info = session.primaryCameraInfo
+                    if (info != null) {
+                        camera = session.primaryCamera
+                        attachCameraInfoObservers(info)
+                    }
+                }
+            )
+            // ImageCapture/VideoCapture not bound in this phase. Recording dual = no-op snackbar.
+            imageCapture = null
+            videoCapture = null
+        } catch (e: Exception) {
+            Log.e(TAG, "Dual GL bind failed, falling back", e)
+            _snackbarMessage.trySend("Dual camera failed; using single")
+            session.stop(provider)
+            dualSession = null
+            bindSingle(provider, lifecycleOwner)
         }
     }
 
@@ -164,88 +230,16 @@ class CameraViewModel @Inject constructor(
         attachCameraInfoObservers(cameraInstance.cameraInfo)
     }
 
-    private fun bindDual(
-        provider: ProcessCameraProvider,
-        lifecycleOwner: LifecycleOwner
-    ) {
-        // Per Google's Jetpack Camera App reference:
-        // ONE shared UseCaseGroup (single Preview + single VideoCapture) is passed to BOTH
-        // SingleCameraConfigs. CameraX uses CompositionSettings to merge both cameras into
-        // that one Preview surface AND into the VideoCapture's encoder. Two separate Previews
-        // would only render their own camera (front PiP black bug); the composite is the
-        // single Preview output.
-        //
-        // Constraints:
-        //   - 720p resolution cap.
-        //   - No ImageCapture in concurrent mode.
-
-        val preview = Preview.Builder().build().apply {
-            setSurfaceProvider { req -> _surfaceRequest.value = req }
-        }
-        val recorder = Recorder.Builder()
-            .setQualitySelector(QualitySelector.from(Quality.HD))
-            .build()
-        val videoCaptureUseCase = VideoCapture.withOutput(recorder)
-
-        val sharedUseCases = UseCaseGroup.Builder()
-            .addUseCase(preview)
-            .addUseCase(videoCaptureUseCase)
-            .build()
-
-        // Fill composition — primary camera renders into entire frame.
-        val fillComposition = CompositionSettings.Builder()
-            .setAlpha(1f)
-            .setOffset(0f, 0f)
-            .setScale(1f, 1f)
-            .build()
-        // PiP composition — secondary camera in top-right, ~1/3 size. Coords normalized:
-        // x/y in [-1,1] from frame center; scale in [0,1].
-        val pipComposition = CompositionSettings.Builder()
-            .setAlpha(1f)
-            .setOffset(2 / 3f - 0.1f, -2 / 3f + 0.1f)
-            .setScale(1 / 3f, 1 / 3f)
-            .build()
-
-        // Selector order stays stable across swaps so CameraX's concurrent session keeps
-        // the same physical-camera→encoder mapping. Only the per-config composition flips,
-        // which CameraX honors in BOTH the Preview surface and the VideoCapture encoder.
-        val backPrimary = _uiState.value.dualBackPrimary
-        val backComposition = if (backPrimary) fillComposition else pipComposition
-        val frontComposition = if (backPrimary) pipComposition else fillComposition
-
-        val backConfig = ConcurrentCamera.SingleCameraConfig(
-            CameraSelector.DEFAULT_BACK_CAMERA,
-            sharedUseCases,
-            backComposition,
-            lifecycleOwner
-        )
-        val frontConfig = ConcurrentCamera.SingleCameraConfig(
-            CameraSelector.DEFAULT_FRONT_CAMERA,
-            sharedUseCases,
-            frontComposition,
-            lifecycleOwner
-        )
-
-        val concurrent = provider.bindToLifecycle(listOf(backConfig, frontConfig))
-        // Track whichever camera is currently primary for flash/zoom.
-        val primaryFacing = if (backPrimary) {
-            CameraSelector.LENS_FACING_BACK
-        } else {
-            CameraSelector.LENS_FACING_FRONT
-        }
-        val primary = concurrent.cameras.firstOrNull {
-            it.cameraInfo.lensFacing == primaryFacing
-        } ?: concurrent.cameras.first()
-        camera = primary
-        imageCapture = null
-        videoCapture = videoCaptureUseCase
-        attachCameraInfoObservers(primary.cameraInfo)
+    private fun releaseDualSession() {
+        dualSession?.stop(cameraProvider)
+        dualSession = null
     }
 
     fun stopCamera() {
         cameraJob?.cancel()
         cameraJob = null
         detachCameraInfoObservers()
+        releaseDualSession()
         cameraProvider?.unbindAll()
         clearCameraHandles()
         _surfaceRequest.value = null
@@ -292,16 +286,17 @@ class CameraViewModel @Inject constructor(
     }
 
     fun toggleCamera() {
-        // Dual active: swap primary/PiP instead of changing single-cam lens.
-        if (_uiState.value.useDualCamera) {
-            // Active Recording is bound to current videoCapture+recorder. Rebind would create
-            // a new videoCapture but old recording keeps writing the previous composition,
-            // so the saved file wouldn't reflect the swap. Block until stopped.
-            if (_activeRecording.value != null) {
-                _snackbarMessage.trySend("Stop recording before swapping cameras")
-                return
+        // Dual active: live swap of primary/PiP via GL renderer flag — no rebind, no encoder break.
+        val session = dualSession
+        if (_uiState.value.useDualCamera && session != null) {
+            val newPrimary = !_uiState.value.dualBackPrimary
+            session.setBackPrimary(newPrimary)
+            _uiState.update { it.copy(dualBackPrimary = newPrimary) }
+            // Re-attach flash/zoom observers to whichever camera is now primary.
+            session.primaryCameraInfo?.let { info ->
+                camera = session.primaryCamera
+                attachCameraInfoObservers(info)
             }
-            _uiState.update { it.copy(dualBackPrimary = !it.dualBackPrimary) }
             return
         }
         _uiState.update { it.copy(useFront = !it.useFront) }
@@ -407,6 +402,12 @@ class CameraViewModel @Inject constructor(
 
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
     fun toggleRecording() {
+        // Phase 1 of the GL pipeline: dual recording is wired in Phase 2 (DualVideoEncoder).
+        // For now block in dual so users see clear feedback rather than silent no-op.
+        if (_uiState.value.useDualCamera && dualSession != null) {
+            _snackbarMessage.trySend("Dual recording: coming in Phase 2")
+            return
+        }
         val capture = videoCapture
         if (capture == null) {
             _snackbarMessage.trySend("Camera not ready")

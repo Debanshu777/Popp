@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.debanshu777.popp.ui.features.camera.dual.DualPreviewSurface
 
 @OptIn(ExperimentalZeroShutterLag::class)
 @SuppressLint("MissingPermission")
@@ -83,10 +84,9 @@ fun CameraScreen(
         }
     }
 
-    // Re-bind only when bindings actually change (lens facing, dual flag, dual primary swap).
-    // Photo/Video toggle does NOT rebind — bindSingle binds both ImageCapture + VideoCapture,
-    // so the same surface serves both. Switching modes is pure UI state.
-    LifecycleStartEffect(uiState.useFront, uiState.useDualCamera, uiState.dualBackPrimary) {
+    // Re-bind only when bindings actually change (lens facing, dual flag).
+    // GL primary/PiP swap (dualBackPrimary) does NOT rebind — handled by renderer flag.
+    LifecycleStartEffect(uiState.useFront, uiState.useDualCamera) {
         viewModel.startCamera(lifecycleOwner)
         onStopOrDispose {
             viewModel.stopCamera()
@@ -115,17 +115,24 @@ fun CameraScreen(
             )
         }
     ) { _ ->
-        // In Dual mode CameraX composites both cameras into this single Preview surface
-        // (driven by per-config CompositionSettings). No separate front PiP composable —
-        // the PiP region is rendered by CameraX into the same texture.
-        surfaceRequest?.let { request ->
-            CameraXViewfinder(
-                surfaceRequest = request,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(bottom = 48.dp)
-                    .clip(RoundedCornerShape(20.dp))
+        if (uiState.useDualCamera) {
+            // GL composite path — own SurfaceView feeds renderer, which composites both
+            // cameras into a single texture. Live primary/PiP swap is a renderer flag flip.
+            DualPreviewSurface(
+                onSurfaceReady = viewModel::onDualPreviewSurfaceReady,
+                onSurfaceChanged = viewModel::onDualPreviewSurfaceChanged,
+                onSurfaceDestroyed = viewModel::onDualPreviewSurfaceDestroyed
             )
+        } else {
+            surfaceRequest?.let { request ->
+                CameraXViewfinder(
+                    surfaceRequest = request,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(bottom = 48.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                )
+            }
         }
     }
 }
