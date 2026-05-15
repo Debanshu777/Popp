@@ -2,6 +2,18 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## Deep-Dive Docs
+
+Topic-specific narrative docs live under `docs/`. Read the relevant one BEFORE editing the matching subsystem — they explain the *why* and the non-obvious constraints that aren't visible from the code alone.
+
+- `docs/01-camera-preview.md` — `SurfaceRequest` ↔ `CameraXViewfinder` bridge, `LifecycleStartEffect` rebind keys (Photo↔Video does NOT rebind), `CameraInfo.torchState`/`zoomState` observers.
+- `docs/02-photo-and-video-capture.md` — `ImageCapture.OutputFileOptions` + `MediaStoreOutputOptions` paths, `POP_IMG_` / `POPP_VID_` prefix contract, gallery `LIKE` filter.
+- `docs/03-concurrent-camera.md` — `ConcurrentCamera.SingleCameraConfig` × 2 sharing ONE `UseCaseGroup`, `CompositionSettings` fill vs PiP, 720p cap, no `ImageCapture` in dual.
+- `docs/04-concurrent-video-recording.md` — composited Preview surface IS the encoder input, single MP4 output, why no `MediaMuxer`/FFmpeg needed.
+- `docs/05-permissions.md` — Accompanist `MultiplePermissionsState` gate, `PermissionEnum` sealed-style queue, optional-perm drop-on-decline, two SDK-split lists must stay in sync.
+
+When introducing a new subsystem worth a deep-dive (e.g. gallery internals, Navigation3 backstack, theming), add a new doc under `docs/` and link it here.
+
 ## Build & Test
 
 Single-module Gradle project. Use the wrapper.
