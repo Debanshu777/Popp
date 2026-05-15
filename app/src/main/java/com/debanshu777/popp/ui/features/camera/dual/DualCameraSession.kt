@@ -126,6 +126,35 @@ class DualCameraSession {
         renderer.onSurfaceSizeChanged(width, height)
     }
 
+    /**
+     * Start recording. Creates a [DualVideoEncoder], hands its input Surface to the renderer
+     * as a 2nd eglSurface; from this point each composite frame is also rendered to the
+     * encoder. Live primary/PiP swap (which is just a renderer flag flip) lands in the saved
+     * MP4 with no rebind, no encoder reset.
+     *
+     * @return the active encoder, or null on failure.
+     */
+    fun startRecording(
+        contentResolver: android.content.ContentResolver,
+        orientationDegrees: Int,
+        onFinished: (android.net.Uri?) -> Unit
+    ): DualVideoEncoder? {
+        val encoder = DualVideoEncoder(contentResolver, orientationDegrees)
+        encoder.onFinished = onFinished
+        if (!encoder.start()) return null
+        val surface = encoder.inputSurface ?: return run {
+            encoder.stop()
+            null
+        }
+        renderer.setEncoderSurface(surface, ENCODER_WIDTH, ENCODER_HEIGHT)
+        return encoder
+    }
+
+    fun stopRecording(encoder: DualVideoEncoder) {
+        renderer.setEncoderSurface(null, 0, 0)
+        encoder.stop()
+    }
+
     fun stop(provider: ProcessCameraProvider?) {
         provider?.unbindAll()
         backCamera = null
@@ -140,5 +169,7 @@ class DualCameraSession {
     companion object {
         private const val PREVIEW_WIDTH = 1280
         private const val PREVIEW_HEIGHT = 720
+        private const val ENCODER_WIDTH = 1280
+        private const val ENCODER_HEIGHT = 720
     }
 }

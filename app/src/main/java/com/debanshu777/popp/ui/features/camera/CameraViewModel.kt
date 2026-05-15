@@ -35,6 +35,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.debanshu777.popp.data.media.MediaConstants
 import com.debanshu777.popp.ui.features.camera.dual.DualCameraSession
+import com.debanshu777.popp.ui.features.camera.dual.DualVideoEncoder
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
@@ -103,6 +104,7 @@ class CameraViewModel @Inject constructor(
     private var cameraProvider: ProcessCameraProvider? = null
     private var cameraJob: Job? = null
     private var dualSession: DualCameraSession? = null
+    private var dualEncoder: DualVideoEncoder? = null
 
     private val torchObserver = Observer<Int> { torchState ->
         _uiState.update { it.copy(flashEnabled = torchState == TorchState.ON) }
@@ -231,8 +233,65 @@ class CameraViewModel @Inject constructor(
     }
 
     private fun releaseDualSession() {
+        dualEncoder?.let {
+            try { it.stop() } catch (_: Exception) {}
+        }
+        dualEncoder = null
         dualSession?.stop(cameraProvider)
         dualSession = null
+        if (_uiState.value.isRecording) {
+            _uiState.update { it.copy(isRecording = false) }
+        }
+    }
+
+    @RequiresPermission(Manifest.permission.RECORD_AUDIO)
+    private fun toggleDualRecording(session: DualCameraSession) {
+        val current = dualEncoder
+        if (current != null) {
+            try {
+                session.stopRecording(current)
+                dualEncoder = null
+                _uiState.update { it.copy(isRecording = false) }
+                _snackbarMessage.trySend("Recording stopped")
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to stop dual recording", e)
+                _snackbarMessage.trySend("Failed to stop recording")
+            }
+            return
+        }
+        try {
+            val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            val orientation = when (windowManager.defaultDisplay.rotation) {
+                Surface.ROTATION_0 -> 90 // back camera natural-mount → portrait MP4
+                Surface.ROTATION_90 -> 0
+                Surface.ROTATION_180 -> 270
+                Surface.ROTATION_270 -> 180
+                else -> 90
+            }
+            val encoder = session.startRecording(
+                contentResolver = context.contentResolver,
+                orientationDegrees = orientation,
+                onFinished = { _ ->
+                    // Encoder loop already updated muxer + MediaStore; UI state updated above
+                    // synchronously on stop call, but if encoder ended on its own (error),
+                    // reflect that here.
+                    if (dualEncoder != null) {
+                        dualEncoder = null
+                        _uiState.update { it.copy(isRecording = false) }
+                    }
+                }
+            )
+            if (encoder == null) {
+                _snackbarMessage.trySend("Failed to start recording")
+                return
+            }
+            dualEncoder = encoder
+            _uiState.update { it.copy(isRecording = true) }
+            _snackbarMessage.trySend("Recording started")
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start dual recording", e)
+            _snackbarMessage.trySend("Failed to start recording")
+        }
     }
 
     fun stopCamera() {
@@ -402,10 +461,11 @@ class CameraViewModel @Inject constructor(
 
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
     fun toggleRecording() {
-        // Phase 1 of the GL pipeline: dual recording is wired in Phase 2 (DualVideoEncoder).
-        // For now block in dual so users see clear feedback rather than silent no-op.
-        if (_uiState.value.useDualCamera && dualSession != null) {
-            _snackbarMessage.trySend("Dual recording: coming in Phase 2")
+        // Dual mode goes through the GL encoder pipeline (DualVideoEncoder); single mode uses
+        // the existing CameraX VideoCapture path.
+        val session = dualSession
+        if (_uiState.value.useDualCamera && session != null) {
+            toggleDualRecording(session)
             return
         }
         val capture = videoCapture

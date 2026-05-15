@@ -4,7 +4,6 @@ import android.annotation.SuppressLint
 import androidx.annotation.OptIn
 import androidx.camera.compose.CameraXViewfinder
 import androidx.camera.core.ExperimentalZeroShutterLag
-import androidx.camera.video.Recording
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -101,7 +100,7 @@ fun CameraScreen(
                 selectedMode = uiState.selectedMode,
                 isDualSupported = uiState.isConcurrentCameraSupported,
                 useDualCamera = uiState.useDualCamera,
-                activeRecording = activeRecording,
+                isRecording = activeRecording != null || uiState.isRecording,
                 onModeSelected = viewModel::setMode,
                 toggleCamera = viewModel::toggleCamera,
                 capturePhoto = viewModel::capturePhoto,
@@ -164,7 +163,7 @@ private fun ModeSelectorRow(
     selectedMode: CameraMode,
     isDualSupported: Boolean,
     useDualCamera: Boolean,
-    activeRecording: Recording?,
+    isRecording: Boolean,
     onModeSelected: (CameraMode) -> Unit,
     toggleCamera: () -> Unit,
     capturePhoto: () -> Unit,
@@ -196,7 +195,7 @@ private fun ModeSelectorRow(
                     Icon(
                         when {
                             selectedMode == CameraMode.Photo -> Icons.Default.PhotoCamera
-                            activeRecording != null -> Icons.Default.Stop
+                            isRecording -> Icons.Default.Stop
                             else -> Icons.Outlined.Circle
                         }, contentDescription = null
                     )

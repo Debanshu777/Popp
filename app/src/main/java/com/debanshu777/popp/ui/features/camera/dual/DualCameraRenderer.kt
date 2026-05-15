@@ -5,6 +5,7 @@ import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLContext
 import android.opengl.EGLDisplay
+import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
@@ -49,6 +50,16 @@ class DualCameraRenderer {
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglConfig: EGLConfig? = null
     private var previewSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var encoderSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+
+    @Volatile
+    private var encoderInputSurface: Surface? = null
+
+    @Volatile
+    private var encoderWidth: Int = 0
+
+    @Volatile
+    private var encoderHeight: Int = 0
 
     private var program = 0
     private var aPositionLoc = 0
@@ -121,6 +132,33 @@ class DualCameraRenderer {
         }
     }
 
+    /**
+     * Attach a MediaCodec input Surface as a 2nd eglSurface in the same EGL context. After
+     * this, every drawFrame() will render to BOTH preview AND encoder. Pass `null` to
+     * detach (recording stopped).
+     */
+    fun setEncoderSurface(surface: Surface?, width: Int, height: Int) {
+        post {
+            // Detach old encoder surface if any.
+            if (encoderSurface != EGL14.EGL_NO_SURFACE) {
+                EGL14.eglDestroySurface(eglDisplay, encoderSurface)
+                encoderSurface = EGL14.EGL_NO_SURFACE
+            }
+            encoderInputSurface = surface
+            encoderWidth = width
+            encoderHeight = height
+            if (surface != null && eglConfig != null) {
+                val attribs = intArrayOf(EGL14.EGL_NONE)
+                encoderSurface = EGL14.eglCreateWindowSurface(
+                    eglDisplay, eglConfig, surface, attribs, 0
+                )
+                if (encoderSurface == EGL14.EGL_NO_SURFACE) {
+                    Log.e(TAG, "Failed to create encoder eglSurface")
+                }
+            }
+        }
+    }
+
     fun release() {
         released = true
         post {
@@ -129,6 +167,10 @@ class DualCameraRenderer {
             if (backTexId != 0) GLES20.glDeleteTextures(1, intArrayOf(backTexId), 0)
             if (frontTexId != 0) GLES20.glDeleteTextures(1, intArrayOf(frontTexId), 0)
             if (program != 0) GLES20.glDeleteProgram(program)
+            if (encoderSurface != EGL14.EGL_NO_SURFACE) {
+                EGL14.eglDestroySurface(eglDisplay, encoderSurface)
+                encoderSurface = EGL14.EGL_NO_SURFACE
+            }
             if (previewSurface != EGL14.EGL_NO_SURFACE) {
                 EGL14.eglDestroySurface(eglDisplay, previewSurface)
             }
@@ -269,26 +311,47 @@ class DualCameraRenderer {
             return
         }
 
-        EGL14.eglMakeCurrent(eglDisplay, previewSurface, previewSurface, eglContext)
-        GLES20.glViewport(0, 0, viewportWidth, viewportHeight)
+        // Use back's frame timestamp as PTS for encoder (close enough; both feeds are <1ms apart
+        // in steady-state).
+        val frameTimestampNs = backST.timestamp
+
+        // Draw to preview eglSurface.
+        drawToSurface(previewSurface, viewportWidth, viewportHeight, frameTimestampNs)
+
+        // If recording, draw the SAME composite to the encoder eglSurface.
+        if (encoderSurface != EGL14.EGL_NO_SURFACE) {
+            drawToSurface(encoderSurface, encoderWidth, encoderHeight, frameTimestampNs)
+        }
+    }
+
+    private fun drawToSurface(target: EGLSurface, width: Int, height: Int, presentationTimeNs: Long) {
+        if (!EGL14.eglMakeCurrent(eglDisplay, target, target, eglContext)) {
+            Log.w(TAG, "eglMakeCurrent failed")
+            return
+        }
+        GLES20.glViewport(0, 0, width, height)
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
         GLES20.glUseProgram(program)
 
         val backPrim = backPrimary
+        val backST = backSurfaceTexture!!
+        val frontST = frontSurfaceTexture!!
         val (primaryTexId, primaryST) = if (backPrim) backTexId to backST else frontTexId to frontST
         val (secondaryTexId, secondaryST) = if (backPrim) frontTexId to frontST else backTexId to backST
 
-        // Primary fills viewport.
         primaryST.getTransformMatrix(texMatrix)
         drawQuad(primaryTexId, identityMvp, texMatrix)
 
-        // Secondary in PiP.
         secondaryST.getTransformMatrix(texMatrix)
         drawQuad(secondaryTexId, pipMvp, texMatrix)
 
-        EGL14.eglSwapBuffers(eglDisplay, previewSurface)
+        // PTS only matters for encoder surface — preview ignores it.
+        if (target == encoderSurface) {
+            EGLExt.eglPresentationTimeANDROID(eglDisplay, target, presentationTimeNs)
+        }
+        EGL14.eglSwapBuffers(eglDisplay, target)
     }
 
     private fun drawQuad(texId: Int, mvp: FloatArray, tex: FloatArray) {
