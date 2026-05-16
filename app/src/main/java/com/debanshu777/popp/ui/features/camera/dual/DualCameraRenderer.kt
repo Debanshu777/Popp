@@ -383,29 +383,45 @@ class DualCameraRenderer {
         val backPrim = backPrimary
         val backST = backSurfaceTexture!!
         val frontST = frontSurfaceTexture!!
-        val (primaryTexId, primaryST) = if (backPrim) backTexId to backST else frontTexId to frontST
-        val (secondaryTexId, secondaryST) = if (backPrim) frontTexId to frontST else backTexId to backST
+        val (primaryTexId, primaryST, primaryIsFront) = if (backPrim) {
+            Triple(backTexId, backST, false)
+        } else {
+            Triple(frontTexId, frontST, true)
+        }
+        val (secondaryTexId, secondaryST, secondaryIsFront) = if (backPrim) {
+            Triple(frontTexId, frontST, true)
+        } else {
+            Triple(backTexId, backST, false)
+        }
 
-        // Build a per-frame MVP that:
-        //   - rotates the unit quad by rotationDegrees so portrait preview is upright
-        //   - center-crops camera buffer (landscape) to viewport (portrait or landscape)
-        //     so we don't see stretching or letterbox bars
-        val fillMvp = buildAspectMvp(width, height, rotationDegrees, scale = 1f, offsetX = 0f, offsetY = 0f)
-
+        // Primary fills viewport edge-to-edge.
+        val fillMvp = buildPlacementMvp(scale = 1f, offsetX = 0f, offsetY = 0f)
         primaryST.getTransformMatrix(texMatrix)
-        drawQuad(primaryTexId, fillMvp, texMatrix)
+        val primaryTex = buildTexMatrix(
+            stMatrix = texMatrix,
+            viewportW = width,
+            viewportH = height,
+            rotationDegrees = rotationDegrees,
+            mirrorX = primaryIsFront
+        )
+        drawQuad(primaryTexId, fillMvp, primaryTex)
 
-        // PiP: same rotation/aspect handling, then translate+scale into the corner.
-        // Compute PiP MVP by composing offset+scale onto the aspect-corrected MVP.
-        val pipMvpComposed = buildAspectMvp(
-            width, height, rotationDegrees,
+        // PiP: top-right, 1/3 size. Aspect-correct crop applied inside the PiP rect using
+        // the PiP's own aspect ratio (which equals viewport's since scale is uniform).
+        val pipMvp = buildPlacementMvp(
             scale = 1f / 3f,
             offsetX = 2f / 3f - 0.1f,
             offsetY = 2f / 3f - 0.1f
         )
-
         secondaryST.getTransformMatrix(texMatrix)
-        drawQuad(secondaryTexId, pipMvpComposed, texMatrix)
+        val secondaryTex = buildTexMatrix(
+            stMatrix = texMatrix,
+            viewportW = width,
+            viewportH = height,
+            rotationDegrees = rotationDegrees,
+            mirrorX = secondaryIsFront
+        )
+        drawQuad(secondaryTexId, pipMvp, secondaryTex)
 
         if (!isPreview) {
             EGLExt.eglPresentationTimeANDROID(eglDisplay, target, presentationTimeNs)
@@ -413,25 +429,34 @@ class DualCameraRenderer {
         EGL14.eglSwapBuffers(eglDisplay, target)
     }
 
+    /** MVP: pure offset + scale for placing the quad inside viewport. No rotation, no aspect. */
+    private fun buildPlacementMvp(scale: Float, offsetX: Float, offsetY: Float): FloatArray {
+        val mvp = FloatArray(16)
+        Matrix.setIdentityM(mvp, 0)
+        Matrix.translateM(mvp, 0, offsetX, offsetY, 0f)
+        Matrix.scaleM(mvp, 0, scale, scale, 1f)
+        return mvp
+    }
+
     /**
-     * Build an MVP matrix that:
-     *  1. Translates to (offsetX, offsetY) in clip space
-     *  2. Scales by `scale`
-     *  3. Rotates by rotationDegrees around Z
-     *  4. Pre-corrects for camera-buffer-aspect vs viewport-aspect mismatch (center-crop)
-     *
-     * Order of multiplication matters: T * S * R * AspectCorrection applied to the unit quad.
+     * Build a texture matrix that:
+     *   1. Applies SurfaceTexture's native transform (handles GL Y-flip and any
+     *      CameraX-set orientation hint).
+     *   2. Rotates UV space around (0.5, 0.5) so the sensor's landscape buffer appears
+     *      upright on a portrait viewport.
+     *   3. Center-crops UV range so the rotated image fills the viewport without stretching.
+     *      Critically the crop is in UV SAMPLING space — vertex quad stays at [-1,1]^2 so
+     *      the texture isn't geometrically distorted.
+     *   4. For front-facing camera, flips horizontally (selfie convention).
      */
-    private fun buildAspectMvp(
+    private fun buildTexMatrix(
+        stMatrix: FloatArray,
         viewportW: Int,
         viewportH: Int,
         rotationDegrees: Int,
-        scale: Float,
-        offsetX: Float,
-        offsetY: Float
+        mirrorX: Boolean
     ): FloatArray {
-        // After rotation by rotationDegrees, the camera buffer's effective dims (as seen on
-        // screen) flip when rotation is 90 or 270. We need to compute aspect after rotation.
+        // After rotation, the buffer's effective dims (as displayed) swap when rotation is 90/270.
         val rotated = rotationDegrees == 90 || rotationDegrees == 270
         val effectiveBufW = if (rotated) cameraBufferHeight.toFloat() else cameraBufferWidth.toFloat()
         val effectiveBufH = if (rotated) cameraBufferWidth.toFloat() else cameraBufferHeight.toFloat()
@@ -439,26 +464,34 @@ class DualCameraRenderer {
         val viewportAspect = viewportW.toFloat() / viewportH.toFloat()
         val bufAspect = effectiveBufW / effectiveBufH
 
-        // Center-crop: scale up the smaller dimension so the buffer covers the viewport.
-        // Then GL clipping discards the overflow.
-        var sx = 1f
-        var sy = 1f
+        // Center-crop in UV space: SHRINK the sampled UV range in the over-sized direction so
+        // the visible texture matches viewport aspect with no stretching.
+        var cropX = 1f
+        var cropY = 1f
         if (bufAspect > viewportAspect) {
-            // buffer wider than viewport — scale x up so height fits
-            sx = bufAspect / viewportAspect
+            // Buffer wider than viewport — sample only center horizontal portion.
+            cropX = viewportAspect / bufAspect
         } else {
-            // buffer taller than viewport — scale y up so width fits
-            sy = viewportAspect / bufAspect
+            // Buffer taller than viewport — sample only center vertical portion.
+            cropY = bufAspect / viewportAspect
         }
 
-        val mvp = FloatArray(16)
-        Matrix.setIdentityM(mvp, 0)
-        // Order: M = T * S * R * Crop
-        Matrix.translateM(mvp, 0, offsetX, offsetY, 0f)
-        Matrix.scaleM(mvp, 0, scale, scale, 1f)
-        Matrix.rotateM(mvp, 0, rotationDegrees.toFloat(), 0f, 0f, 1f)
-        Matrix.scaleM(mvp, 0, sx, sy, 1f)
-        return mvp
+        // Build local UV transform around UV center (0.5, 0.5):
+        //   result = T(0.5) * R * Crop * T(-0.5)
+        val local = FloatArray(16)
+        Matrix.setIdentityM(local, 0)
+        Matrix.translateM(local, 0, 0.5f, 0.5f, 0f)
+        Matrix.rotateM(local, 0, rotationDegrees.toFloat(), 0f, 0f, 1f)
+        Matrix.scaleM(local, 0, cropX, cropY, 1f)
+        if (mirrorX) {
+            Matrix.scaleM(local, 0, -1f, 1f, 1f)
+        }
+        Matrix.translateM(local, 0, -0.5f, -0.5f, 0f)
+
+        // Final = ST * local
+        val result = FloatArray(16)
+        Matrix.multiplyMM(result, 0, stMatrix, 0, local, 0)
+        return result
     }
 
     private fun drawQuad(texId: Int, mvp: FloatArray, tex: FloatArray) {
