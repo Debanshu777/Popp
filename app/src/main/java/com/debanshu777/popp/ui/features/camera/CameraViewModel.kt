@@ -7,7 +7,6 @@ import android.content.pm.PackageManager
 import android.provider.MediaStore
 import android.util.Log
 import android.view.Surface
-import android.view.WindowManager
 import androidx.annotation.OptIn
 import androidx.annotation.RequiresPermission
 import androidx.camera.core.Camera
@@ -87,6 +86,10 @@ class CameraViewModel @Inject constructor(
 
     fun onDualPreviewSurfaceReady(surface: Surface, width: Int, height: Int) {
         _dualPreviewTarget.value = DualPreviewTarget(surface, width, height)
+        // After initial bind, the SurfaceHolder may deliver a fresh Surface (rotation, size,
+        // visibility change). Forward to the renderer so it can re-create its eglSurface
+        // against the new producer instead of rendering to a stale handle.
+        dualSession?.onPreviewSurface(surface, width, height)
     }
 
     fun onDualPreviewSurfaceChanged(width: Int, height: Int) {
@@ -97,6 +100,16 @@ class CameraViewModel @Inject constructor(
         _dualPreviewTarget.value = null
     }
 
+    /**
+     * Push display rotation from the Compose layer. The view system is the canonical source
+     * of rotation; ViewModel just caches and forwards to the GL renderer. Call on first
+     * composition AND on every configuration change.
+     */
+    fun setDisplayRotation(degrees: Int) {
+        displayRotationDegrees = degrees
+        dualSession?.setDisplayRotationDegrees(degrees)
+    }
+
     // Hardware handles — kept private; not UI state.
     private var camera: Camera? = null
     private var imageCapture: ImageCapture? = null
@@ -105,6 +118,16 @@ class CameraViewModel @Inject constructor(
     private var cameraJob: Job? = null
     private var dualSession: DualCameraSession? = null
     private var dualEncoder: DualVideoEncoder? = null
+
+    /**
+     * Cached display rotation in degrees (0/90/180/270). Compose owns the source of truth
+     * (read from `LocalView.current.display`) and pushes here via [setDisplayRotation]. The
+     * ViewModel forwards to the GL session and uses it for photo EXIF orientation. Default 0
+     * is correct for portrait — covers the case where capture happens before Compose has had
+     * a chance to push.
+     */
+    @Volatile
+    private var displayRotationDegrees: Int = 0
 
     private val torchObserver = Observer<Int> { torchState ->
         _uiState.update { it.copy(flashEnabled = torchState == TorchState.ON) }
@@ -169,10 +192,10 @@ class CameraViewModel @Inject constructor(
         val session = DualCameraSession()
         dualSession = session
         try {
-            // Camera sensors are mounted landscape; rotate UV by display→sensor delta so
-            // portrait preview shows upright frames. For a portrait device (ROTATION_0) and
-            // a back-cam mounted at 90° sensor orientation, that's a 90° rotation.
-            session.setDisplayRotationDegrees(displayRotationToSensorDeltaDegrees())
+            // Pass cached display rotation. Renderer combines this with each camera's
+            // CameraInfo.sensorRotationDegrees to compute correct UV rotation per camera (back
+            // and front have different sensor mount orientations).
+            session.setDisplayRotationDegrees(displayRotationDegrees)
             session.start(
                 provider = provider,
                 lifecycleOwner = lifecycleOwner,
@@ -196,25 +219,6 @@ class CameraViewModel @Inject constructor(
             session.stop(provider)
             dualSession = null
             bindSingle(provider, lifecycleOwner)
-        }
-    }
-
-    /**
-     * Returns degrees the camera buffer must be rotated to appear upright on the device.
-     * For a back camera mounted at 90° sensor orientation on a portrait device:
-     *   ROTATION_0   → 90  (rotate camera 90° CW to make landscape buffer portrait)
-     *   ROTATION_90  → 0   (device landscape matches sensor)
-     *   ROTATION_180 → 270
-     *   ROTATION_270 → 180
-     */
-    private fun displayRotationToSensorDeltaDegrees(): Int {
-        val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        return when (windowManager.defaultDisplay.rotation) {
-            Surface.ROTATION_0 -> 90
-            Surface.ROTATION_90 -> 0
-            Surface.ROTATION_180 -> 270
-            Surface.ROTATION_270 -> 180
-            else -> 90
         }
     }
 
@@ -283,17 +287,11 @@ class CameraViewModel @Inject constructor(
             return
         }
         try {
-            val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            val orientation = when (windowManager.defaultDisplay.rotation) {
-                Surface.ROTATION_0 -> 90 // back camera natural-mount → portrait MP4
-                Surface.ROTATION_90 -> 0
-                Surface.ROTATION_180 -> 270
-                Surface.ROTATION_270 -> 180
-                else -> 90
-            }
+            // Encoder buffer is now drawn display-upright (portrait), so the MP4 needs no
+            // playback rotation. Hint stays 0 regardless of device rotation at record start.
             val encoder = session.startRecording(
                 contentResolver = context.contentResolver,
-                orientationDegrees = orientation,
+                orientationDegrees = 0,
                 onFinished = { _ ->
                     // Encoder loop already updated muxer + MediaStore; UI state updated above
                     // synchronously on stop call, but if encoder ended on its own (error),
@@ -443,22 +441,13 @@ class CameraViewModel @Inject constructor(
 
         val name = "${MediaConstants.IMAGE_PREFIX}${System.currentTimeMillis()}.jpg"
 
-        val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        val orientation = when (windowManager.defaultDisplay.rotation) {
-            Surface.ROTATION_0 -> 0
-            Surface.ROTATION_90 -> 90
-            Surface.ROTATION_180 -> 180
-            Surface.ROTATION_270 -> 270
-            else -> 0
-        }
-
         val contentValues = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, name)
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/Popp")
             put(MediaStore.Images.Media.DATE_TAKEN, System.currentTimeMillis())
             put(MediaStore.Images.Media.DATE_ADDED, System.currentTimeMillis() / 1000)
-            put(MediaStore.Images.Media.ORIENTATION, orientation)
+            put(MediaStore.Images.Media.ORIENTATION, displayRotationDegrees)
         }
 
         val outputOptions = ImageCapture.OutputFileOptions.Builder(

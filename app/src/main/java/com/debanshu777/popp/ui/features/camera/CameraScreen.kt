@@ -1,6 +1,7 @@
 package com.debanshu777.popp.ui.features.camera
 
 import android.annotation.SuppressLint
+import android.view.Surface
 import androidx.annotation.OptIn
 import androidx.camera.compose.CameraXViewfinder
 import androidx.camera.core.ExperimentalZeroShutterLag
@@ -55,6 +56,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
@@ -90,6 +93,24 @@ fun CameraScreen(
         onStopOrDispose {
             viewModel.stopCamera()
         }
+    }
+
+    // Push display rotation to the ViewModel whenever orientation changes. Compose owns the
+    // canonical rotation source via LocalView.display; ViewModel only caches/forwards.
+    // LocalConfiguration recomposes on configuration change, so keying on its orientation
+    // value triggers a re-read of the (possibly updated) display rotation.
+    val configuration = LocalConfiguration.current
+    val view = LocalView.current
+    LaunchedEffect(configuration.orientation) {
+        @Suppress("DEPRECATION") // view.display.rotation works on all our supported APIs
+        val degrees = when (view.display?.rotation) {
+            Surface.ROTATION_0 -> 0
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        viewModel.setDisplayRotation(degrees)
     }
 
     Scaffold(

@@ -1,5 +1,6 @@
 package com.debanshu777.popp.ui.features.camera.dual
 
+import android.Manifest
 import android.content.ContentResolver
 import android.content.ContentValues
 import android.media.AudioFormat
@@ -15,6 +16,8 @@ import android.os.HandlerThread
 import android.provider.MediaStore
 import android.util.Log
 import android.view.Surface
+import androidx.annotation.RequiresApi
+import androidx.annotation.RequiresPermission
 import com.debanshu777.popp.data.media.MediaConstants
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
@@ -22,8 +25,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 private const val TAG = "DualVideoEncoder"
 
 private const val VIDEO_MIME = "video/avc"
-private const val VIDEO_WIDTH = 1280
-private const val VIDEO_HEIGHT = 720
+// Encoder buffer dims are passed in per-recording so the saved MP4 matches the on-screen
+// preview aspect ratio exactly. Bitrate / framerate / I-frame interval stay fixed.
 private const val VIDEO_BITRATE = 6_000_000
 private const val VIDEO_FRAMERATE = 30
 private const val VIDEO_IFRAME_INTERVAL = 1
@@ -56,7 +59,9 @@ private const val AUDIO_BUFFER_SIZE = 4 * 1024
  */
 class DualVideoEncoder(
     private val contentResolver: ContentResolver,
-    private val orientationDegrees: Int
+    private val orientationDegrees: Int,
+    private val videoWidth: Int,
+    private val videoHeight: Int,
 ) {
     private var videoCodec: MediaCodec? = null
     private var audioCodec: MediaCodec? = null
@@ -89,6 +94,8 @@ class DualVideoEncoder(
      * Configure codecs + muxer + AudioRecord and start encoding loops. Returns true on
      * successful start.
      */
+    @RequiresApi(Build.VERSION_CODES.O)
+    @RequiresPermission(Manifest.permission.RECORD_AUDIO)
     fun start(): Boolean {
         try {
             setupVideo()
@@ -115,7 +122,7 @@ class DualVideoEncoder(
     }
 
     private fun setupVideo() {
-        val format = MediaFormat.createVideoFormat(VIDEO_MIME, VIDEO_WIDTH, VIDEO_HEIGHT).apply {
+        val format = MediaFormat.createVideoFormat(VIDEO_MIME, videoWidth, videoHeight).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_BITRATE)
             setInteger(MediaFormat.KEY_FRAME_RATE, VIDEO_FRAMERATE)
@@ -128,6 +135,7 @@ class DualVideoEncoder(
         }
     }
 
+    @RequiresPermission(Manifest.permission.RECORD_AUDIO)
     private fun setupAudio() {
         val minBuf = AudioRecord.getMinBufferSize(
             AUDIO_SAMPLE_RATE,
@@ -156,6 +164,7 @@ class DualVideoEncoder(
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.O)
     private fun setupMuxer() {
         val name = "${MediaConstants.VIDEO_PREFIX}${System.currentTimeMillis()}.mp4"
         val values = ContentValues().apply {

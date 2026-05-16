@@ -61,6 +61,14 @@ class DualCameraRenderer {
     private var previewSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var encoderSurface: EGLSurface = EGL14.EGL_NO_SURFACE
 
+    /**
+     * Track the Android Surface backing previewSurface. SurfaceHolder may deliver a brand-new
+     * Surface on visibility/rotation/size changes; comparing identity here lets us re-create
+     * the eglSurface instead of silently rendering to a dead buffer.
+     */
+    @Volatile
+    private var currentPreviewAndroidSurface: Surface? = null
+
     @Volatile
     private var encoderInputSurface: Surface? = null
 
@@ -92,9 +100,24 @@ class DualCameraRenderer {
     private val texMatrix = FloatArray(16)
     private val tmpMatrix = FloatArray(16)
 
-    /** Camera native buffer size (sensor). Used for aspect-correct viewport math. */
-    private val cameraBufferWidth = 1280
-    private val cameraBufferHeight = 720
+    /**
+     * Per-camera negotiated buffer size (post-CameraX resolution selection). Defaults to
+     * 1280×720 so the first few frames before [setBufferSize] is called still render sanely.
+     * Drives aspect-correct UV crop math in [buildTexMatrix].
+     */
+    @Volatile var backBufferWidth: Int = 1280
+    @Volatile var backBufferHeight: Int = 720
+    @Volatile var frontBufferWidth: Int = 1280
+    @Volatile var frontBufferHeight: Int = 720
+
+    /**
+     * Per-camera sensor mount orientation in degrees. Real values come from
+     * [CameraInfo.sensorRotationDegrees] after CameraX bind; defaults reflect typical
+     * Android phones (back=90, front=270) so first frames are upright even before the
+     * session pushes real values.
+     */
+    @Volatile var backSensorRotationDegrees: Int = 90
+    @Volatile var frontSensorRotationDegrees: Int = 270
 
     private var backTexId = 0
     private var frontTexId = 0
@@ -106,6 +129,10 @@ class DualCameraRenderer {
 
     @Volatile
     private var viewportHeight = 0
+
+    /** Public read-only accessors so DualCameraSession can size the encoder to viewport aspect. */
+    val viewportPixelWidth: Int get() = viewportWidth
+    val viewportPixelHeight: Int get() = viewportHeight
 
     @Volatile
     private var released = false
@@ -142,8 +169,91 @@ class DualCameraRenderer {
     /** Updates viewport size (call from SurfaceHolder.surfaceChanged). */
     fun onSurfaceSizeChanged(width: Int, height: Int) {
         post {
+            if (viewportWidth != width || viewportHeight != height) {
+                Log.d(TAG, "viewport=${width}x${height} (was ${viewportWidth}x${viewportHeight})")
+            }
             viewportWidth = width
             viewportHeight = height
+        }
+    }
+
+    /**
+     * Called whenever Compose delivers a Surface (initial bind AND any subsequent change due
+     * to size/rotation/visibility). If the Android Surface identity changed since last bind,
+     * we destroy the stale previewSurface eglSurface and re-create one against the new
+     * Surface. Otherwise just update viewport dims.
+     *
+     * Without this re-attach, rotating the device while in dual mode produces a black or
+     * frozen preview because SurfaceHolder hands us a fresh Surface but the eglSurface still
+     * points at the old (now invalid) producer.
+     */
+    fun onPreviewSurface(surface: Surface, width: Int, height: Int) {
+        post {
+            val cfg = eglConfig
+            if (cfg != null && surface !== currentPreviewAndroidSurface) {
+                if (previewSurface != EGL14.EGL_NO_SURFACE) {
+                    EGL14.eglMakeCurrent(
+                        eglDisplay,
+                        EGL14.EGL_NO_SURFACE,
+                        EGL14.EGL_NO_SURFACE,
+                        eglContext
+                    )
+                    EGL14.eglDestroySurface(eglDisplay, previewSurface)
+                    previewSurface = EGL14.EGL_NO_SURFACE
+                }
+                val attribs = intArrayOf(EGL14.EGL_NONE)
+                val newSurface = EGL14.eglCreateWindowSurface(
+                    eglDisplay, cfg, surface, attribs, 0
+                )
+                if (newSurface == EGL14.EGL_NO_SURFACE) {
+                    Log.e(TAG, "Failed to re-create previewSurface")
+                    return@post
+                }
+                previewSurface = newSurface
+                currentPreviewAndroidSurface = surface
+                EGL14.eglMakeCurrent(eglDisplay, previewSurface, previewSurface, eglContext)
+            }
+            viewportWidth = width
+            viewportHeight = height
+        }
+    }
+
+    /**
+     * Push the camera's actually-negotiated buffer size to the renderer. Call from
+     * `Preview.setSurfaceProvider` after reading `SurfaceRequest.resolution`. Also
+     * sets the SurfaceTexture default buffer size as a belt-and-suspenders hint to the
+     * producer (Camera2 will override it if it disagrees, but most devices honor it).
+     */
+    fun setBufferSize(facing: CameraFacing, width: Int, height: Int) {
+        post {
+            Log.d(TAG, "setBufferSize $facing = ${width}x${height}")
+            when (facing) {
+                CameraFacing.BACK -> {
+                    backBufferWidth = width
+                    backBufferHeight = height
+                    backSurfaceTexture?.setDefaultBufferSize(width, height)
+                }
+                CameraFacing.FRONT -> {
+                    frontBufferWidth = width
+                    frontBufferHeight = height
+                    frontSurfaceTexture?.setDefaultBufferSize(width, height)
+                }
+            }
+        }
+    }
+
+    /**
+     * Push per-camera sensor mount orientation. Read from `CameraInfo.sensorRotationDegrees`
+     * after `provider.bindToLifecycle(...)`. Effective UV rotation is computed inside
+     * [buildTexMatrix] as `(sensor - display + 360) % 360`.
+     */
+    fun setSensorRotation(facing: CameraFacing, degrees: Int) {
+        post {
+            Log.d(TAG, "setSensorRotation $facing = $degrees")
+            when (facing) {
+                CameraFacing.BACK -> backSensorRotationDegrees = degrees
+                CameraFacing.FRONT -> frontSensorRotationDegrees = degrees
+            }
         }
     }
 
@@ -190,7 +300,9 @@ class DualCameraRenderer {
             }
             if (previewSurface != EGL14.EGL_NO_SURFACE) {
                 EGL14.eglDestroySurface(eglDisplay, previewSurface)
+                previewSurface = EGL14.EGL_NO_SURFACE
             }
+            currentPreviewAndroidSurface = null
             if (eglContext != EGL14.EGL_NO_CONTEXT) {
                 EGL14.eglDestroyContext(eglDisplay, eglContext)
             }
@@ -243,6 +355,7 @@ class DualCameraRenderer {
             eglDisplay, eglConfig, outputSurface, surfaceAttribs, 0
         )
         check(previewSurface != EGL14.EGL_NO_SURFACE) { "eglCreateWindowSurface failed" }
+        currentPreviewAndroidSurface = outputSurface
 
         check(EGL14.eglMakeCurrent(eglDisplay, previewSurface, previewSurface, eglContext)) {
             "eglMakeCurrent failed"
@@ -338,35 +451,37 @@ class DualCameraRenderer {
             0L
         }
 
-        // Preview: portrait viewport. Apply rotation so portrait device shows upright frame.
+        // Single coordinate frame for both targets: display-upright. Encoder buffer is now
+        // portrait (e.g. 720×1280) too — no orientationHint trickery, no sensor-native split.
+        // Same display rotation applied to both, so what user sees on screen lands in MP4.
         drawToSurface(
             target = previewSurface,
             width = viewportWidth,
             height = viewportHeight,
-            rotationDegrees = displayRotationDegrees,
+            displayRotationDeg = displayRotationDegrees,
             isPreview = true,
             presentationTimeNs = 0L
         )
 
-        // Encoder: stay sensor-native landscape (1280×720). orientationHint on the muxer
-        // tells the player to rotate.
         if (encoderSurface != EGL14.EGL_NO_SURFACE) {
             drawToSurface(
                 target = encoderSurface,
                 width = encoderWidth,
                 height = encoderHeight,
-                rotationDegrees = 0,
+                displayRotationDeg = displayRotationDegrees,
                 isPreview = false,
                 presentationTimeNs = encoderPtsNs
             )
         }
     }
 
+    private var lastLoggedSig: String = ""
+
     private fun drawToSurface(
         target: EGLSurface,
         width: Int,
         height: Int,
-        rotationDegrees: Int,
+        displayRotationDeg: Int,
         isPreview: Boolean,
         presentationTimeNs: Long
     ) {
@@ -383,45 +498,77 @@ class DualCameraRenderer {
         val backPrim = backPrimary
         val backST = backSurfaceTexture!!
         val frontST = frontSurfaceTexture!!
-        val (primaryTexId, primaryST, primaryIsFront) = if (backPrim) {
-            Triple(backTexId, backST, false)
-        } else {
-            Triple(frontTexId, frontST, true)
-        }
-        val (secondaryTexId, secondaryST, secondaryIsFront) = if (backPrim) {
-            Triple(frontTexId, frontST, true)
-        } else {
-            Triple(backTexId, backST, false)
+
+        data class Layer(
+            val texId: Int,
+            val st: SurfaceTexture,
+            val isFront: Boolean,
+            val bufW: Int,
+            val bufH: Int,
+            val sensorRot: Int,
+        )
+        val backLayer = Layer(backTexId, backST, false, backBufferWidth, backBufferHeight, backSensorRotationDegrees)
+        val frontLayer = Layer(frontTexId, frontST, true, frontBufferWidth, frontBufferHeight, frontSensorRotationDegrees)
+        val primary = if (backPrim) backLayer else frontLayer
+        val secondary = if (backPrim) frontLayer else backLayer
+
+        val canvasAspect = width.toFloat() / height.toFloat()
+
+        // Diagnostic — log once per state-change so logcat isn't spammed.
+        val sig = "prev=$isPreview canvas=${width}x${height} disp=$displayRotationDeg primaryFacing=${if (primary.isFront) "F" else "B"} primaryBuf=${primary.bufW}x${primary.bufH} primarySensor=${primary.sensorRot}"
+        if (sig != lastLoggedSig) {
+            Log.d(TAG, sig)
+            lastLoggedSig = sig
         }
 
-        // Primary fills viewport edge-to-edge.
-        val fillMvp = buildPlacementMvp(scale = 1f, offsetX = 0f, offsetY = 0f)
-        primaryST.getTransformMatrix(texMatrix)
+        // ---- Primary: fills the entire viewport ----
+        val fillMvp = buildPlacementMvp(
+            scaleX = 1f, scaleY = 1f, offsetX = 0f, offsetY = 0f
+        )
+        primary.st.getTransformMatrix(texMatrix)
         val primaryTex = buildTexMatrix(
             stMatrix = texMatrix,
-            viewportW = width,
-            viewportH = height,
-            rotationDegrees = rotationDegrees,
-            mirrorX = primaryIsFront
+            placementAspect = canvasAspect,
+            bufferW = primary.bufW,
+            bufferH = primary.bufH,
+            sensorRotationDeg = primary.sensorRot,
+            displayRotationDeg = displayRotationDeg,
+            mirrorX = primary.isFront,
         )
-        drawQuad(primaryTexId, fillMvp, primaryTex)
+        drawQuad(primary.texId, fillMvp, primaryTex)
 
-        // PiP: top-right, 1/3 size. Aspect-correct crop applied inside the PiP rect using
-        // the PiP's own aspect ratio (which equals viewport's since scale is uniform).
+        // ---- PiP: bottom-right, sized to roughly match the legacy CameraX
+        // CompositionSettings PiP. Rect occupies ~35% of canvas width, height set so the rect
+        // pixel aspect = 9:16 (portrait — matches the camera buffer's display-upright aspect),
+        // so the secondary frame fills with no UV crop. ----
+        val pipNormW = 0.35f
+        val pipAspectFixed = 9f / 16f
+        val pipMargin = 0.03f
+        // pipNormH chosen so rect pixel aspect == pipAspectFixed:
+        //   (canvasW * pipNormW) / (canvasH * pipNormH) = pipAspectFixed
+        val canvasAspectF = width.toFloat() / height.toFloat()
+        val pipNormH = (canvasAspectF * pipNormW) / pipAspectFixed
+        // Bottom-right anchor with margin. Clip-space Y is +1 at TOP, -1 at BOTTOM.
+        val pipCenterClipX = 2f * (1f - pipMargin - pipNormW / 2f) - 1f
+        val pipCenterClipY = 2f * (pipMargin + pipNormH / 2f) - 1f
         val pipMvp = buildPlacementMvp(
-            scale = 1f / 3f,
-            offsetX = 2f / 3f - 0.1f,
-            offsetY = 2f / 3f - 0.1f
+            scaleX = pipNormW,
+            scaleY = pipNormH,
+            offsetX = pipCenterClipX,
+            offsetY = pipCenterClipY,
         )
-        secondaryST.getTransformMatrix(texMatrix)
+        val pipAspect = pipAspectFixed
+        secondary.st.getTransformMatrix(texMatrix)
         val secondaryTex = buildTexMatrix(
             stMatrix = texMatrix,
-            viewportW = width,
-            viewportH = height,
-            rotationDegrees = rotationDegrees,
-            mirrorX = secondaryIsFront
+            placementAspect = pipAspect,
+            bufferW = secondary.bufW,
+            bufferH = secondary.bufH,
+            sensorRotationDeg = secondary.sensorRot,
+            displayRotationDeg = displayRotationDeg,
+            mirrorX = secondary.isFront,
         )
-        drawQuad(secondaryTexId, pipMvp, secondaryTex)
+        drawQuad(secondary.texId, pipMvp, secondaryTex)
 
         if (!isPreview) {
             EGLExt.eglPresentationTimeANDROID(eglDisplay, target, presentationTimeNs)
@@ -429,63 +576,78 @@ class DualCameraRenderer {
         EGL14.eglSwapBuffers(eglDisplay, target)
     }
 
-    /** MVP: pure offset + scale for placing the quad inside viewport. No rotation, no aspect. */
-    private fun buildPlacementMvp(scale: Float, offsetX: Float, offsetY: Float): FloatArray {
+    /**
+     * MVP: per-axis scale + clip-space offset. Quad source is full clip space [-1,1]², so
+     * scaling by (sx, sy) shrinks to (2*sx × 2*sy) and translating by (ox, oy) places its
+     * center at that clip-space coord.
+     */
+    private fun buildPlacementMvp(
+        scaleX: Float,
+        scaleY: Float,
+        offsetX: Float,
+        offsetY: Float
+    ): FloatArray {
         val mvp = FloatArray(16)
         Matrix.setIdentityM(mvp, 0)
         Matrix.translateM(mvp, 0, offsetX, offsetY, 0f)
-        Matrix.scaleM(mvp, 0, scale, scale, 1f)
+        Matrix.scaleM(mvp, 0, scaleX, scaleY, 1f)
         return mvp
     }
 
     /**
-     * Build a texture matrix that:
-     *   1. Applies SurfaceTexture's native transform (handles GL Y-flip and any
-     *      CameraX-set orientation hint).
-     *   2. Rotates UV space around (0.5, 0.5) so the sensor's landscape buffer appears
-     *      upright on a portrait viewport.
-     *   3. Center-crops UV range so the rotated image fills the viewport without stretching.
-     *      Critically the crop is in UV SAMPLING space — vertex quad stays at [-1,1]^2 so
-     *      the texture isn't geometrically distorted.
-     *   4. For front-facing camera, flips horizontally (selfie convention).
+     * Build a texture matrix for a layer placed inside a rect with [placementAspect].
+     *
+     * KEY INVARIANT: CameraX `Preview` already bakes the display-upright rotation into the
+     * `SurfaceTexture.getTransformMatrix(...)` value (driven by `Preview.setTargetRotation`).
+     * Sampling at unit UV after applying the ST matrix yields a display-upright frame. We do
+     * NOT add another rotation here — doing so double-rotates by [sensorRotationDeg] and was
+     * the cause of the 90° CCW preview tilt seen in dual mode.
+     *
+     * What we still do locally:
+     *   1. Apply the ST matrix (handles GL Y-flip + the rotation CameraX baked in).
+     *   2. Center-crop UV against the PLACEMENT rect's aspect — buffer's display-upright dims
+     *      depend on whether the ST matrix swaps axes (it does for sensor∥display offsets of
+     *      90/270, which is the common portrait case).
+     *   3. For front-facing camera, mirror X in display space (selfie convention). Built as
+     *      the OUTERMOST UV transform so it always flips along the visible X axis regardless
+     *      of how CameraX rotated the buffer.
      */
     private fun buildTexMatrix(
         stMatrix: FloatArray,
-        viewportW: Int,
-        viewportH: Int,
-        rotationDegrees: Int,
+        placementAspect: Float,
+        bufferW: Int,
+        bufferH: Int,
+        sensorRotationDeg: Int,
+        displayRotationDeg: Int,
         mirrorX: Boolean
     ): FloatArray {
-        // After rotation, the buffer's effective dims (as displayed) swap when rotation is 90/270.
-        val rotated = rotationDegrees == 90 || rotationDegrees == 270
-        val effectiveBufW = if (rotated) cameraBufferHeight.toFloat() else cameraBufferWidth.toFloat()
-        val effectiveBufH = if (rotated) cameraBufferWidth.toFloat() else cameraBufferHeight.toFloat()
-
-        val viewportAspect = viewportW.toFloat() / viewportH.toFloat()
+        // Whether CameraX-rotated buffer ends up with axes swapped vs sensor-native dims.
+        // For the typical phone in portrait (display=0, back=90 / front=270), swap = true →
+        // display-upright dims = (bufH, bufW) i.e. portrait.
+        val rotationDelta = ((sensorRotationDeg - displayRotationDeg) % 360 + 360) % 360
+        val axesSwapped = rotationDelta == 90 || rotationDelta == 270
+        val effectiveBufW = if (axesSwapped) bufferH.toFloat() else bufferW.toFloat()
+        val effectiveBufH = if (axesSwapped) bufferW.toFloat() else bufferH.toFloat()
         val bufAspect = effectiveBufW / effectiveBufH
 
-        // Center-crop in UV space: SHRINK the sampled UV range in the over-sized direction so
-        // the visible texture matches viewport aspect with no stretching.
         var cropX = 1f
         var cropY = 1f
-        if (bufAspect > viewportAspect) {
-            // Buffer wider than viewport — sample only center horizontal portion.
-            cropX = viewportAspect / bufAspect
+        if (bufAspect > placementAspect) {
+            cropX = placementAspect / bufAspect
         } else {
-            // Buffer taller than viewport — sample only center vertical portion.
-            cropY = bufAspect / viewportAspect
+            cropY = bufAspect / placementAspect
         }
 
-        // Build local UV transform around UV center (0.5, 0.5):
-        //   result = T(0.5) * R * Crop * T(-0.5)
+        // Code build order: T(0.5) → Mirror → Crop → T(-0.5).
+        // Vector flow (right→left): V → T(-0.5) → Crop → Mirror → T(0.5).
+        // Mirror is OUTERMOST so it flips along the already-display-oriented X axis.
         val local = FloatArray(16)
         Matrix.setIdentityM(local, 0)
         Matrix.translateM(local, 0, 0.5f, 0.5f, 0f)
-        Matrix.rotateM(local, 0, rotationDegrees.toFloat(), 0f, 0f, 1f)
-        Matrix.scaleM(local, 0, cropX, cropY, 1f)
         if (mirrorX) {
             Matrix.scaleM(local, 0, -1f, 1f, 1f)
         }
+        Matrix.scaleM(local, 0, cropX, cropY, 1f)
         Matrix.translateM(local, 0, -0.5f, -0.5f, 0f)
 
         // Final = ST * local

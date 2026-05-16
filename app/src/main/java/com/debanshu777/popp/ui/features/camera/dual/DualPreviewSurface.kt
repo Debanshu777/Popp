@@ -1,5 +1,6 @@
 package com.debanshu777.popp.ui.features.camera.dual
 
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,12 +19,13 @@ import androidx.compose.ui.viewinterop.AndroidView
  * Surface is created/changed/destroyed so the [DualCameraSession] can wire it to its EGL
  * context.
  *
- * Matches the visual contract of [androidx.camera.compose.CameraXViewfinder] used by the
- * single-camera path: same fillMaxSize + bottom padding + clip shape.
+ * Fills the same area as the single-cam `CameraXViewfinder` — no aspect lock. The renderer
+ * center-crops the camera buffer to match this viewport's aspect, and the encoder is sized
+ * to the SAME viewport pixel aspect at record-start, so what you see is what gets saved.
  */
 @Composable
 fun DualPreviewSurface(
-    onSurfaceReady: (android.view.Surface, Int, Int) -> Unit,
+    onSurfaceReady: (Surface, Int, Int) -> Unit,
     onSurfaceChanged: (Int, Int) -> Unit,
     onSurfaceDestroyed: () -> Unit,
     modifier: Modifier = Modifier

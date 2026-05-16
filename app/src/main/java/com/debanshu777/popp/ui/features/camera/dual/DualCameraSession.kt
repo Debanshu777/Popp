@@ -1,7 +1,11 @@
 package com.debanshu777.popp.ui.features.camera.dual
 
 import android.annotation.SuppressLint
+import android.content.ContentResolver
+import android.net.Uri
+import android.os.Looper
 import android.util.Log
+import android.util.Size
 import android.view.Surface
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraInfo
@@ -9,6 +13,9 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.ConcurrentCamera
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.lifecycle.LifecycleOwner
 
@@ -36,6 +43,14 @@ class DualCameraSession {
     private val renderer = DualCameraRenderer()
     private var backCamera: Camera? = null
     private var frontCamera: Camera? = null
+
+    /** Cached Preview use cases so we can update [Preview.targetRotation] on rotation change. */
+    private var backPreview: Preview? = null
+    private var frontPreview: Preview? = null
+
+    /** Last display rotation degrees pushed in. Applied to Previews on bind + on update. */
+    @Volatile
+    private var displayRotationDegrees: Int = 0
 
     val primaryCameraInfo: CameraInfo?
         get() = if (renderer.backPrimary) backCamera?.cameraInfo else frontCamera?.cameraInfo
@@ -67,27 +82,66 @@ class DualCameraSession {
         val backST = renderer.surfaceTextureFor(CameraFacing.BACK) ?: return
         val frontST = renderer.surfaceTextureFor(CameraFacing.FRONT) ?: return
 
-        backST.setDefaultBufferSize(PREVIEW_WIDTH, PREVIEW_HEIGHT)
-        frontST.setDefaultBufferSize(PREVIEW_WIDTH, PREVIEW_HEIGHT)
+        // Pin resolution deterministically. Without this, CameraX picks the device default
+        // (often 4:3 like 1440×1080, or different sizes per camera) and the renderer's
+        // aspect-correction math runs on stale assumptions → visible stretch.
+        val selector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+            .setResolutionStrategy(
+                ResolutionStrategy(
+                    Size(TARGET_WIDTH, TARGET_HEIGHT),
+                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                )
+            )
+            .build()
 
         // One Preview per facing — each writes into its own SurfaceTexture. Wrapped in its
         // own UseCaseGroup because ConcurrentCamera.SingleCameraConfig requires a UseCaseGroup.
-        val backPreview = Preview.Builder().build().apply {
-            setSurfaceProvider { req ->
-                val surface = Surface(backST)
-                req.provideSurface(surface, java.util.concurrent.Executors.newSingleThreadExecutor()) {
-                    surface.release()
+        // Inside setSurfaceProvider we read SurfaceRequest.resolution (synchronously available)
+        // and push it to the renderer so UV-space crop math uses true buffer dims.
+        //
+        // setTargetRotation: tells CameraX to rotate the buffer to display-upright before it
+        // hands the frame to the SurfaceTexture. SurfaceTexture.getTransformMatrix() then
+        // contains the right rotation, so the GL renderer doesn't need to add any rotation of
+        // its own. Without this, the SurfaceTexture transform is sensor-native and our
+        // composite would render sideways.
+        val targetRotation = degreesToSurfaceRotation(displayRotationDegrees)
+        val backPreview = Preview.Builder()
+            .setResolutionSelector(selector)
+            .setTargetRotation(targetRotation)
+            .build()
+            .apply {
+                setSurfaceProvider { req ->
+                    val res = req.resolution
+                    renderer.setBufferSize(CameraFacing.BACK, res.width, res.height)
+                    val surface = Surface(backST)
+                    req.provideSurface(
+                        surface,
+                        java.util.concurrent.Executors.newSingleThreadExecutor()
+                    ) {
+                        surface.release()
+                    }
                 }
             }
-        }
-        val frontPreview = Preview.Builder().build().apply {
-            setSurfaceProvider { req ->
-                val surface = Surface(frontST)
-                req.provideSurface(surface, java.util.concurrent.Executors.newSingleThreadExecutor()) {
-                    surface.release()
+        val frontPreview = Preview.Builder()
+            .setResolutionSelector(selector)
+            .setTargetRotation(targetRotation)
+            .build()
+            .apply {
+                setSurfaceProvider { req ->
+                    val res = req.resolution
+                    renderer.setBufferSize(CameraFacing.FRONT, res.width, res.height)
+                    val surface = Surface(frontST)
+                    req.provideSurface(
+                        surface,
+                        java.util.concurrent.Executors.newSingleThreadExecutor()
+                    ) {
+                        surface.release()
+                    }
                 }
             }
-        }
+        this.backPreview = backPreview
+        this.frontPreview = frontPreview
 
         val backUseCases = UseCaseGroup.Builder().addUseCase(backPreview).build()
         val frontUseCases = UseCaseGroup.Builder().addUseCase(frontPreview).build()
@@ -113,6 +167,14 @@ class DualCameraSession {
             frontCamera = concurrent.cameras.firstOrNull {
                 it.cameraInfo.lensFacing == CameraSelector.LENS_FACING_FRONT
             }
+            // Per-camera sensor orientation differs (back typically 90°, front typically 270°).
+            // Renderer combines this with display rotation to compute correct UV rotation.
+            backCamera?.cameraInfo?.sensorRotationDegrees?.let {
+                renderer.setSensorRotation(CameraFacing.BACK, it)
+            }
+            frontCamera?.cameraInfo?.sensorRotationDegrees?.let {
+                renderer.setSensorRotation(CameraFacing.FRONT, it)
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Concurrent bind failed", e)
             throw e
@@ -123,37 +185,85 @@ class DualCameraSession {
         renderer.backPrimary = backPrimary
     }
 
-    fun isBackPrimary(): Boolean = renderer.backPrimary
-
     /**
-     * Display rotation in degrees (0/90/180/270). Camera sensors are landscape natively;
-     * pass the device rotation so the renderer rotates the preview UV coords to upright.
-     * Encoder output stays sensor-native landscape — orientationHint on the muxer rotates
-     * on playback.
+     * Display rotation in degrees (0/90/180/270). Pushed into each [Preview]'s
+     * `targetRotation` so CameraX rotates the buffer to display-upright before delivering it
+     * to the SurfaceTexture. The renderer no longer rotates UVs locally — see
+     * [DualCameraRenderer.buildTexMatrix] for the rationale.
      */
     fun setDisplayRotationDegrees(degrees: Int) {
+        displayRotationDegrees = degrees
         renderer.displayRotationDegrees = degrees
+        val surfaceRotation = degreesToSurfaceRotation(degrees)
+        backPreview?.targetRotation = surfaceRotation
+        frontPreview?.targetRotation = surfaceRotation
+    }
+
+    private fun degreesToSurfaceRotation(degrees: Int): Int = when (degrees) {
+        0 -> Surface.ROTATION_0
+        90 -> Surface.ROTATION_90
+        180 -> Surface.ROTATION_180
+        270 -> Surface.ROTATION_270
+        else -> Surface.ROTATION_0
     }
 
     fun onSurfaceSizeChanged(width: Int, height: Int) {
         renderer.onSurfaceSizeChanged(width, height)
     }
 
+    /**
+     * Hand the renderer a (possibly new) Android Surface backing the SurfaceView, plus its
+     * dims. Renderer detects identity change and re-creates its eglSurface; otherwise just
+     * updates viewport.
+     */
+    fun onPreviewSurface(surface: Surface, width: Int, height: Int) {
+        renderer.onPreviewSurface(surface, width, height)
+    }
+
     fun startRecording(
-        contentResolver: android.content.ContentResolver,
+        contentResolver: ContentResolver,
         orientationDegrees: Int,
-        onFinished: (android.net.Uri?) -> Unit
+        onFinished: (Uri?) -> Unit
     ): DualVideoEncoder? {
-        val encoder = DualVideoEncoder(contentResolver, orientationDegrees)
+        // Match encoder pixel aspect to current viewport pixel aspect so the saved MP4 is
+        // visually identical to what the user sees in preview. Both H264 dims must be even
+        // (most encoders prefer multiples of 16); we round down to the nearest 16.
+        val (encW, encH) = computeEncoderDims(
+            renderer.viewportPixelWidth,
+            renderer.viewportPixelHeight
+        )
+        val encoder = DualVideoEncoder(contentResolver, orientationDegrees, encW, encH)
         encoder.onFinished = onFinished
         if (!encoder.start()) return null
         val surface = encoder.inputSurface ?: return run {
             encoder.stop()
             null
         }
-        renderer.setEncoderSurface(surface, ENCODER_WIDTH, ENCODER_HEIGHT)
+        renderer.setEncoderSurface(surface, encW, encH)
         return encoder
     }
+
+    /**
+     * Pick encoder dims with the SAME aspect as the live viewport, scaled so the longer edge
+     * is at most [TARGET_LONG_EDGE]. Both dims rounded DOWN to a multiple of 16 — every H264
+     * encoder we ship to (ARM Mali, Adreno) accepts 16-multiple dims; arbitrary widths fail
+     * configure() on some chipsets.
+     */
+    private fun computeEncoderDims(viewW: Int, viewH: Int): Pair<Int, Int> {
+        if (viewW <= 0 || viewH <= 0) return TARGET_LONG_EDGE_PORTRAIT to TARGET_LONG_EDGE
+        val aspect = viewW.toFloat() / viewH.toFloat()
+        val (w, h) = if (viewW >= viewH) {
+            // Landscape viewport (rare in this app, but cover it).
+            TARGET_LONG_EDGE to (TARGET_LONG_EDGE / aspect).toInt()
+        } else {
+            // Portrait viewport.
+            (TARGET_LONG_EDGE * aspect).toInt() to TARGET_LONG_EDGE
+        }
+        return floorToMultiple(w, 16) to floorToMultiple(h, 16)
+    }
+
+    private fun floorToMultiple(value: Int, multiple: Int): Int =
+        (value / multiple) * multiple
 
     fun stopRecording(encoder: DualVideoEncoder) {
         renderer.setEncoderSurface(null, 0, 0)
@@ -164,17 +274,28 @@ class DualCameraSession {
         provider?.unbindAll()
         backCamera = null
         frontCamera = null
+        backPreview = null
+        frontPreview = null
         renderer.release()
     }
 
     private fun runOnMain(block: () -> Unit) {
-        android.os.Handler(android.os.Looper.getMainLooper()).post(block)
+        android.os.Handler(Looper.getMainLooper()).post(block)
     }
 
     companion object {
-        private const val PREVIEW_WIDTH = 1280
-        private const val PREVIEW_HEIGHT = 720
-        private const val ENCODER_WIDTH = 1280
-        private const val ENCODER_HEIGHT = 720
+        /** Target Preview resolution requested via ResolutionSelector. Actual negotiated
+         *  size (read from `SurfaceRequest.resolution`) is pushed to the renderer. */
+        private const val TARGET_WIDTH = 1280
+        private const val TARGET_HEIGHT = 720
+
+        /**
+         * Encoder long-edge target. Real encoder dims are computed at record-start to match
+         * the live viewport aspect — we just cap the long edge here so the bitrate budget
+         * stays sensible across phone screen aspects (9:16, 9:18, 9:19.5, 9:20, 9:21).
+         */
+        private const val TARGET_LONG_EDGE = 1280
+        // Portrait short-edge fallback if viewport dims are unavailable at record start.
+        private const val TARGET_LONG_EDGE_PORTRAIT = 720
     }
 }
