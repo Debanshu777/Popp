@@ -169,9 +169,6 @@ class DualCameraRenderer {
     /** Updates viewport size (call from SurfaceHolder.surfaceChanged). */
     fun onSurfaceSizeChanged(width: Int, height: Int) {
         post {
-            if (viewportWidth != width || viewportHeight != height) {
-                Log.d(TAG, "viewport=${width}x${height} (was ${viewportWidth}x${viewportHeight})")
-            }
             viewportWidth = width
             viewportHeight = height
         }
@@ -226,7 +223,6 @@ class DualCameraRenderer {
      */
     fun setBufferSize(facing: CameraFacing, width: Int, height: Int) {
         post {
-            Log.d(TAG, "setBufferSize $facing = ${width}x${height}")
             when (facing) {
                 CameraFacing.BACK -> {
                     backBufferWidth = width
@@ -249,7 +245,6 @@ class DualCameraRenderer {
      */
     fun setSensorRotation(facing: CameraFacing, degrees: Int) {
         post {
-            Log.d(TAG, "setSensorRotation $facing = $degrees")
             when (facing) {
                 CameraFacing.BACK -> backSensorRotationDegrees = degrees
                 CameraFacing.FRONT -> frontSensorRotationDegrees = degrees
@@ -475,8 +470,6 @@ class DualCameraRenderer {
         }
     }
 
-    private var lastLoggedSig: String = ""
-
     private fun drawToSurface(
         target: EGLSurface,
         width: Int,
@@ -513,13 +506,6 @@ class DualCameraRenderer {
         val secondary = if (backPrim) frontLayer else backLayer
 
         val canvasAspect = width.toFloat() / height.toFloat()
-
-        // Diagnostic — log once per state-change so logcat isn't spammed.
-        val sig = "prev=$isPreview canvas=${width}x${height} disp=$displayRotationDeg primaryFacing=${if (primary.isFront) "F" else "B"} primaryBuf=${primary.bufW}x${primary.bufH} primarySensor=${primary.sensorRot}"
-        if (sig != lastLoggedSig) {
-            Log.d(TAG, sig)
-            lastLoggedSig = sig
-        }
 
         // ---- Primary: fills the entire viewport ----
         val fillMvp = buildPlacementMvp(

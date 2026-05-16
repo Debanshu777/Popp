@@ -3,7 +3,8 @@ package com.debanshu777.popp.ui.features.gallery
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.debanshu777.popp.data.media.MediaDescriptor
-import com.debanshu777.popp.data.media.MediaRepository
+import com.debanshu777.popp.ui.features.gallery.usecase.DeleteMediaUseCase
+import com.debanshu777.popp.ui.features.gallery.usecase.LoadMediaUseCase
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,7 +15,8 @@ import kotlinx.coroutines.launch
 
 @HiltViewModel
 class GalleryViewModel @Inject constructor(
-    private val mediaRepository: MediaRepository
+    private val loadMediaUseCase: LoadMediaUseCase,
+    private val deleteMediaUseCase: DeleteMediaUseCase,
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(GalleryUiState())
     val uiState: StateFlow<GalleryUiState> = _uiState.asStateFlow()
@@ -26,24 +28,25 @@ class GalleryViewModel @Inject constructor(
     fun loadMedia() {
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true, error = null) }
-            try {
-                val media = mediaRepository.getAllMedia()
-                _uiState.update {
-                    it.copy(
-                        media = media,
-                        segmentedMedia = media.segmentBy(it.viewMode),
-                        isLoading = false,
-                        error = null
-                    )
+            loadMediaUseCase()
+                .onSuccess { media ->
+                    _uiState.update {
+                        it.copy(
+                            media = media,
+                            segmentedMedia = media.segmentBy(it.viewMode),
+                            isLoading = false,
+                            error = null,
+                        )
+                    }
                 }
-            } catch (e: Exception) {
-                _uiState.update {
-                    it.copy(
-                        isLoading = false,
-                        error = e.message ?: "Failed to load media"
-                    )
+                .onFailure { e ->
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            error = e.message ?: "Failed to load media",
+                        )
+                    }
                 }
-            }
         }
     }
 
@@ -52,20 +55,20 @@ class GalleryViewModel @Inject constructor(
             if (state.viewMode == mode) return@update state
             state.copy(
                 viewMode = mode,
-                segmentedMedia = state.media.segmentBy(mode)
+                segmentedMedia = state.media.segmentBy(mode),
             )
         }
     }
 
     fun deleteMedia(mediaDescriptor: MediaDescriptor.Content) {
         viewModelScope.launch {
-            val success = mediaRepository.deleteMedia(mediaDescriptor)
+            val success = deleteMediaUseCase(mediaDescriptor)
             if (success) {
                 _uiState.update { state ->
                     val remaining = state.media - mediaDescriptor
                     state.copy(
                         media = remaining,
-                        segmentedMedia = remaining.segmentBy(state.viewMode)
+                        segmentedMedia = remaining.segmentBy(state.viewMode),
                     )
                 }
             } else {

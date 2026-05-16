@@ -12,6 +12,7 @@ Topic-specific narrative docs live under `docs/`. Read the relevant one BEFORE e
 - `docs/04-concurrent-video-recording.md` — composited Preview surface IS the encoder input, single MP4 output, why no `MediaMuxer`/FFmpeg needed. **Superseded by doc 06 in current code** — kept for historical context.
 - `docs/05-permissions.md` — Accompanist `MultiplePermissionsState` gate, `PermissionEnum` sealed-style queue, optional-perm drop-on-decline, two SDK-split lists must stay in sync.
 - `docs/06-live-dual-swap.md` — GLES + MediaCodec composite pipeline replacing `ConcurrentCamera`. Two `SurfaceTexture`s, one shader, two eglSurfaces (preview + encoder) sharing one EGL context. Live primary/PiP swap mid-recording lands seamlessly in saved MP4. Files: `ui/features/camera/dual/{DualCameraRenderer, DualCameraSession, DualVideoEncoder, DualPreviewSurface}.kt`.
+- `docs/07-usecase-architecture.md` — Per-action use cases + `CameraSessionRepository` + `CameraProviderRepository`. ViewModels are UI orchestrators only; all blocking work hops to `@IoDispatcher` inside use cases; CameraX binds hop to `Dispatchers.Main.immediate`. DI: `di/DispatcherModule.kt`, `di/CameraDataModule.kt`, qualifiers in `di/qualifiers/Dispatchers.kt`.
 
 When introducing a new subsystem worth a deep-dive (e.g. gallery internals, Navigation3 backstack, theming), add a new doc under `docs/` and link it here.
 
@@ -41,13 +42,18 @@ Single-Activity Compose app. Entry = `MainActivity` → `PoppTheme` → permissi
 
 **Navigation3.** `MainContent` uses `rememberNavBackStack` + `NavDisplay`. Destinations are `@Serializable data object`s under `navigation/NavigableScreen.kt`. Backstack survives state restoration via a `SavedStateConfiguration` with a `SerializersModule` polymorphic block declared at `MainActivity.kt:40-48`. **Any new `NavigableScreen` subclass MUST be registered in that polymorphic block** or restoration will crash. Helpers in `navigation/NavigationExtensions.kt` (`replaceLast`, `popIfPossible`).
 
-**DI.** `PoppApplication` is `@HiltAndroidApp`. Single Hilt module `di/MediaModule.kt` binds `LocalMediaRepository → MediaRepository` as `@Singleton`. ViewModels are `@HiltViewModel` and consumed in Composables via `hiltViewModel()`.
+**DI.** `PoppApplication` is `@HiltAndroidApp`. Hilt modules:
+- `di/MediaModule.kt` — binds `LocalMediaRepository → MediaRepository` (`@Singleton`).
+- `di/CameraDataModule.kt` — binds `DefaultCameraProviderRepository → CameraProviderRepository` and `DefaultCameraSessionRepository → CameraSessionRepository` (`@Singleton`).
+- `di/DispatcherModule.kt` — provides `@IoDispatcher`/`@DefaultDispatcher CoroutineDispatcher` (qualifiers in `di/qualifiers/Dispatchers.kt`).
 
-**Camera pipeline (`ui/features/camera/CameraViewModel.kt`).** Holds CameraX state in `MutableStateFlow`s (`camera`, `imageCapture`, `videoCapture`, `surfaceRequest`, `useFront`, `selectedMode`, `flashEnabled`, `currentZoom`, `availableZoomLevels`, `hasFlashUnit`, `activeRecording`). `startCamera` awaits `ProcessCameraProvider`, builds `Preview` + `ImageCapture(ZERO_SHUTTER_LAG)` + `VideoCapture(Recorder@HIGHEST)`, and binds all three to the lifecycle. `CameraScreen` drives lifecycle through `LifecycleStartEffect(useFront)` and observes `torchState` / `zoomState` LiveData via `LaunchedEffect(camera, lifecycleOwner)`. Snackbar messages flow through a `Channel(CONFLATED)`. Modes (`Photo`/`Video`/`Duel`) defined in `CameraMode.kt`; the FAB action switches on `selectedMode`.
+Use cases are auto-injected via `@Inject constructor` — no module needed. ViewModels are `@HiltViewModel` and consumed in Composables via `hiltViewModel()`.
+
+**Camera pipeline.** UI orchestration in `ui/features/camera/CameraViewModel.kt`; all hardware/session work in `ui/features/camera/usecase/*.kt` use cases backed by `data/camera/CameraSessionRepository` (singleton flow of live handles) and `data/camera/CameraProviderRepository` (thin wrapper around CameraX `ProcessCameraProvider`). Use cases own threading: blocking work `withContext(@IoDispatcher)`, CameraX binds `withContext(Dispatchers.Main.immediate)`. ViewModel stays on `viewModelScope`. `CameraScreen` drives lifecycle through `LifecycleStartEffect(useFront, useDualCamera)`. Snackbar messages flow through a `Channel(CONFLATED)`. Modes (`Photo`/`Video`) defined in `CameraMode.kt`; the FAB action switches on `selectedMode`. See `docs/06-live-dual-swap.md` for the GL composite pipeline and `docs/07-usecase-architecture.md` for the use-case layout.
 
 **Media persistence convention.** Captured files are written to `DCIM/Popp/` via `MediaStore` with names prefixed by `MediaConstants.IMAGE_PREFIX` (`POP_IMG_`) / `VIDEO_PREFIX` (`POPP_VID_`). `LocalMediaRepository` queries MediaStore with a `DISPLAY_NAME LIKE 'PREFIX%'` selection so the in-app gallery shows ONLY app-captured media — anything written without those prefixes will be invisible to the gallery. Note the prefixes are intentionally inconsistent (`POP_` vs `POPP_`); preserve them exactly when changing capture code.
 
-**Gallery.** `GalleryViewModel` calls `MediaRepository.getAllMedia()` then groups via `DateUtils` extensions (`groupByDate` / `groupByMonth`) keyed by header strings (`"Today"`, `"Yesterday"`, `"MMMM d, yyyy"`, `"MMMM yyyy"`). View mode toggle (`GalleryViewMode.DAILY|MONTHLY`) re-groups in-memory without re-querying. `GalleryScreen` renders a `LazyColumn` of `stickyHeader` + `MediaGridSection` per group.
+**Gallery.** `GalleryViewModel` invokes `LoadMediaUseCase` (wraps `MediaRepository.getAllMedia()` on `@IoDispatcher`), then groups via `DateUtils` extensions (`groupByDate` / `groupByMonth`) keyed by header strings (`"Today"`, `"Yesterday"`, `"MMMM d, yyyy"`, `"MMMM yyyy"`). `DeleteMediaUseCase` handles row removal. View mode toggle (`GalleryViewMode.DAILY|MONTHLY`) re-groups in-memory without re-querying. `GalleryScreen` renders a `LazyColumn` of `stickyHeader` + `MediaGridSection` per group.
 
 **Theming.** `ui/theme/Theme.kt` uses MaterialKolor `rememberDynamicColorScheme(seed = 0xFF4285F4, isAmoled = true)` wrapped in `MaterialExpressiveTheme` with `MotionScheme.expressive()`. A `SharedTransitionLayout` is installed at the theme root and exposed via `LocalSharedTransitionScope` for shared-element transitions across screens.
 
@@ -56,10 +62,15 @@ Single-Activity Compose app. Entry = `MainActivity` → `PoppTheme` → permissi
 ```
 com.debanshu777.popp
 ├── MainActivity, PoppApplication
-├── data/media        — MediaRepository, LocalMediaRepository, MediaDescriptor, MediaConstants
-├── di                — Hilt modules
+├── data
+│   ├── camera        — CameraProviderRepository, CameraSessionRepository, CameraSessionState, DualPreviewTarget
+│   └── media         — MediaRepository, LocalMediaRepository, MediaDescriptor, MediaConstants
+├── di                — Hilt modules (MediaModule, CameraDataModule, DispatcherModule, qualifiers/)
 ├── navigation        — NavigableScreen, NavigationExtensions
 └── ui
-    ├── features/{camera,gallery,permissions}   — Screen + ViewModel + UiState per feature
+    ├── features
+    │   ├── camera    — CameraScreen, CameraViewModel, CameraUiState, CameraMode, dual/, usecase/
+    │   ├── gallery   — GalleryScreen, GalleryViewModel, GalleryUiState, usecase/
+    │   └── permissions
     └── theme         — PoppTheme, Color, Type
 ```
