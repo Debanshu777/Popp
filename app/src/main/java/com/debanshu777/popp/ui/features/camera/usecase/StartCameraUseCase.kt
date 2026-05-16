@@ -1,18 +1,20 @@
 package com.debanshu777.popp.ui.features.camera.usecase
 
-import android.content.Context
 import androidx.lifecycle.LifecycleOwner
 import com.debanshu777.popp.data.camera.CameraProviderRepository
 import com.debanshu777.popp.data.camera.CameraSessionRepository
 import com.debanshu777.popp.ui.features.camera.CameraMode
 import com.debanshu777.popp.ui.features.camera.dual.DualCameraSession
-import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 
 /**
  * Top-level camera bring-up. Awaits the CameraX provider, unbinds anything stale, then
  * routes to either [BindDualCameraUseCase] (Video + dual flag + device supports concurrent)
  * or [BindSingleCameraUseCase].
+ *
+ * CAMERA permission is checked at activity entry via accompanist-permissions; no
+ * per-call-site check needed (matches CameraX convention — its own `bindToLifecycle` is not
+ * `@RequiresPermission`-annotated).
  *
  * Returns a [Result] describing which path was taken so the VM can wire its observers.
  */
@@ -23,7 +25,6 @@ class StartCameraUseCase @Inject constructor(
     private val bindDualCamera: BindDualCameraUseCase,
     private val canBindConcurrentCameras: CanBindConcurrentCamerasUseCase,
     private val stopDualRecordingIfActive: StopDualRecordingIfActiveUseCase,
-    @param:ApplicationContext private val context: Context,
 ) {
     sealed interface Result {
         data object Single : Result
@@ -41,7 +42,7 @@ class StartCameraUseCase @Inject constructor(
         onDualPrimaryReady: (DualCameraSession) -> Unit,
     ): Result {
         return try {
-            val provider = providerRepository.awaitProvider(context)
+            val provider = providerRepository.awaitProvider()
             sessionRepository.setProvider(provider)
 
             // Release any prior recording + provider bindings.

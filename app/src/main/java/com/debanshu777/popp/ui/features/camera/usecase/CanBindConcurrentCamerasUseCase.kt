@@ -1,10 +1,8 @@
 package com.debanshu777.popp.ui.features.camera.usecase
 
-import android.content.Context
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.core.CameraSelector
 import com.debanshu777.popp.data.camera.CameraProviderRepository
-import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 
 /**

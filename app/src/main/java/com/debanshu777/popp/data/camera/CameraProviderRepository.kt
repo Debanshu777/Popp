@@ -1,6 +1,5 @@
 package com.debanshu777.popp.data.camera
 
-import android.content.Context
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ConcurrentCamera
@@ -13,10 +12,13 @@ import androidx.lifecycle.LifecycleOwner
  * depend on an interface instead of the static `awaitInstance(...)` call. All methods are
  * pass-throughs to the underlying provider; the provider is fetched lazily on first use and
  * cached for the process lifetime.
+ *
+ * Implementations hold an `@ApplicationContext` internally so callers don't have to thread
+ * it through.
  */
 interface CameraProviderRepository {
 
-    suspend fun awaitProvider(context: Context): ProcessCameraProvider
+    suspend fun awaitProvider(): ProcessCameraProvider
 
     fun availableConcurrentCameraInfos(provider: ProcessCameraProvider): List<List<CameraInfo>>
 

@@ -1,8 +1,6 @@
 package com.debanshu777.popp.ui.features.camera.dual
 
 import android.Manifest
-import android.content.ContentResolver
-import android.content.ContentValues
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaCodec
@@ -13,12 +11,12 @@ import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.os.HandlerThread
-import android.provider.MediaStore
 import android.util.Log
 import android.view.Surface
 import androidx.annotation.RequiresApi
 import androidx.annotation.RequiresPermission
 import com.debanshu777.popp.data.media.MediaConstants
+import com.debanshu777.popp.data.media.MediaStoreGateway
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -58,7 +56,7 @@ private const val AUDIO_BUFFER_SIZE = 4 * 1024
  *  - Muxer is locked: track add + writeSampleData go through synchronized blocks.
  */
 class DualVideoEncoder(
-    private val contentResolver: ContentResolver,
+    private val mediaStore: MediaStoreGateway,
     private val orientationDegrees: Int,
     private val videoWidth: Int,
     private val videoHeight: Int,
@@ -167,23 +165,11 @@ class DualVideoEncoder(
     @RequiresApi(Build.VERSION_CODES.O)
     private fun setupMuxer() {
         val name = "${MediaConstants.VIDEO_PREFIX}${System.currentTimeMillis()}.mp4"
-        val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, name)
-            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/Popp")
-            put(MediaStore.Video.Media.DATE_TAKEN, System.currentTimeMillis())
-            put(MediaStore.Video.Media.DATE_ADDED, System.currentTimeMillis() / 1000)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Video.Media.IS_PENDING, 1)
-            }
-        }
-        val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+        val pending = mediaStore.insertPendingVideo(name)
             ?: error("MediaStore insert returned null")
-        outputUri = uri
-        val pfd = contentResolver.openFileDescriptor(uri, "rw")
-            ?: error("openFileDescriptor returned null")
-        fd = pfd
-        muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
+        outputUri = pending.uri
+        fd = pending.fd
+        muxer = MediaMuxer(pending.fd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
             setOrientationHint(orientationDegrees)
         }
     }
@@ -336,12 +322,7 @@ class DualVideoEncoder(
             muxer?.release()
         } catch (_: Exception) {}
         try {
-            outputUri?.let { uri ->
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val v = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
-                    contentResolver.update(uri, v, null, null)
-                }
-            }
+            outputUri?.let { mediaStore.finalizePendingVideo(it) }
         } catch (e: Exception) {
             Log.w(TAG, "MediaStore finalize failed", e)
         }

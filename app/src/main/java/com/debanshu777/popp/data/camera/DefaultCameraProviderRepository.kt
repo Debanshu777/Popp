@@ -8,13 +8,16 @@ import androidx.camera.core.UseCase
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.lifecycle.awaitInstance
 import androidx.lifecycle.LifecycleOwner
+import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
 @Singleton
-class DefaultCameraProviderRepository @Inject constructor() : CameraProviderRepository {
+class DefaultCameraProviderRepository @Inject constructor(
+    @param:ApplicationContext private val context: Context,
+) : CameraProviderRepository {
 
-    override suspend fun awaitProvider(context: Context): ProcessCameraProvider =
+    override suspend fun awaitProvider(): ProcessCameraProvider =
         ProcessCameraProvider.awaitInstance(context)
 
     override fun availableConcurrentCameraInfos(

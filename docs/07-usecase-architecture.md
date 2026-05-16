@@ -12,18 +12,26 @@
 2. **Use cases own threading.** Each `suspend operator fun invoke(...)` wraps blocking work in `withContext(@IoDispatcher)`. The VM just `viewModelScope.launch { useCase() }` — never thinks about dispatchers.
 3. **CameraX bind on `Main.immediate`.** CameraX requires main-thread binding. Forced inside the bind use cases regardless of caller dispatcher.
 4. **Mutable hardware state lives in a singleton repository.** `CameraSessionRepository` holds the live `Camera`, `ImageCapture`, `VideoCapture`, `SurfaceRequest`, `Recording`, `DualCameraSession`, `DualVideoEncoder`, and `DualPreviewTarget` handles as a `StateFlow<CameraSessionState>`. Use cases mutate via narrow setters; the VM observes derived fields.
-5. **CameraX provider wrapped.** `CameraProviderRepository` interface (impl: `DefaultCameraProviderRepository`) hides `ProcessCameraProvider.awaitInstance(...)` and `bindToLifecycle(...)` behind injected calls. Tests can fake it.
-6. **Dispatcher qualifiers.** `@IoDispatcher` / `@DefaultDispatcher` provided by `DispatcherModule`. Tests substitute `UnconfinedTestDispatcher`.
+5. **CameraX provider wrapped.** `CameraProviderRepository` interface (impl: `DefaultCameraProviderRepository`) hides `ProcessCameraProvider.awaitInstance(...)` and `bindToLifecycle(...)` behind injected calls. The impl injects `@ApplicationContext` itself so `awaitProvider()` takes no parameters — Context does not get threaded through use cases. Tests can fake it.
+6. **MediaStore writes go through a gateway.** `MediaStoreGateway` (`data/media/MediaStoreGateway.kt`) is a `@Singleton` injected with `@ApplicationContext`. It owns ContentValues + RELATIVE_PATH + MIME scaffolding for image/video inserts, exposes `mainExecutor`, hides CameraX's `prepareRecording(context, ...)` Context dependency, and centralizes the dual-encoder pending-video lifecycle (`insertPendingVideo` / `finalizePendingVideo`, with Q-only IS_PENDING branching). Use cases inject the gateway instead of raw `Context`. Gallery reads stay in `LocalMediaRepository` (different role: cursor scans).
+7. **Dispatcher qualifiers.** `@IoDispatcher` / `@DefaultDispatcher` provided by `DispatcherModule`. Tests substitute `UnconfinedTestDispatcher`.
 
 ## Layout
 
 ```
 data/camera/
-├── CameraProviderRepository.kt          ← interface
-├── DefaultCameraProviderRepository.kt   ← wraps ProcessCameraProvider singleton
+├── CameraProviderRepository.kt          ← interface (awaitProvider() takes no Context)
+├── DefaultCameraProviderRepository.kt   ← wraps ProcessCameraProvider singleton; holds @ApplicationContext
 ├── CameraSessionRepository.kt           ← interface (StateFlow + setters)
 ├── DefaultCameraSessionRepository.kt    ← singleton impl
 └── CameraSessionState.kt                ← data class snapshot + DualPreviewTarget
+
+data/media/
+├── MediaRepository.kt                   ← interface (gallery reads)
+├── LocalMediaRepository.kt              ← MediaStore cursor scans; owns ContentResolver for reads
+├── MediaStoreGateway.kt                 ← @Singleton write seam: image/video output options, mainExecutor,
+│                                          prepareVideoRecording, insertPending/finalizePending video
+└── MediaConstants.kt                    ← IMAGE_PREFIX / VIDEO_PREFIX
 
 di/
 ├── DispatcherModule.kt                  ← @Provides @IoDispatcher / @DefaultDispatcher
@@ -79,14 +87,36 @@ This keeps the snackbar messages and UI flag updates in one place (the VM), whil
 
 | Operation | Where it happens | Dispatcher |
 |-----------|------------------|------------|
-| `ProcessCameraProvider.awaitInstance(context)` | `StartCameraUseCase` | suspend-safe (CameraX hops internally) |
+| `ProcessCameraProvider.awaitInstance(context)` | `DefaultCameraProviderRepository.awaitProvider()` (called by `StartCameraUseCase`) | suspend-safe (CameraX hops internally) |
 | `provider.bindToLifecycle(...)` | `BindSingle/DualCameraUseCase` | `Dispatchers.Main.immediate` (CameraX requirement) |
-| `MediaStore.insert(...)` | `CapturePhotoUseCase`, `ToggleVideoRecordingUseCase` | `@IoDispatcher` |
-| `MediaCodec.configure(...)` + `createInputSurface()` | `DualVideoEncoder.start()` (called from `ToggleDualRecordingUseCase`) | DualVideoEncoder owns its own HandlerThreads — use case is sync |
+| `MediaStoreGateway.imageOutputOptions / videoOutputOptions` (ContentValues build + `MediaStore.insert` under the hood) | `CapturePhotoUseCase`, `ToggleVideoRecordingUseCase` | `@IoDispatcher` |
+| `MediaCodec.configure(...)` + `createInputSurface()` + `MediaStoreGateway.insertPendingVideo` | `DualVideoEncoder.start()` (called from `ToggleDualRecordingUseCase`) | DualVideoEncoder owns its own HandlerThreads — use case is sync. **SDK gate**: ToggleDualRecordingUseCase early-returns `Result.Failed` on `Build.VERSION.SDK_INT < O` (MediaMuxer FD ctor + IS_PENDING are API 26+). |
 | `ContentResolver.delete(...)` | `DeleteMediaUseCase` | `@IoDispatcher` |
 | `MediaRepository.getAllMedia()` | `LoadMediaUseCase` | `@IoDispatcher` (repo also wraps internally; outer wrap lets tests fake the dispatcher) |
 | `cameraControl.enableTorch/setZoomRatio` | `ToggleFlashUseCase`, `CycleZoomUseCase` | caller thread (returns `ListenableFuture` we ignore) |
 | State mutation in `CameraSessionRepository` | All use cases | caller thread — `MutableStateFlow.update` is lock-free |
+
+## Context injection: where it lives, where it doesn't
+
+`@ApplicationContext Context` is injected in **only two places** in the camera/media stack:
+
+- `DefaultCameraProviderRepository` — needs Context for `ProcessCameraProvider.awaitInstance(...)`.
+- `MediaStoreGateway` — needs Context for `contentResolver`, `ContextCompat.getMainExecutor(...)`, and CameraX's `prepareRecording(context, ...)`. Also used by `LocalMediaRepository` for the same `contentResolver`, but that injection stays in the read-side repo because it owns cursor scans, not writes.
+
+Use cases inject `MediaStoreGateway` (writes) or the relevant repository (reads) — never raw `Context`. `CameraViewModel` injects `@ApplicationContext context: Context` transiently in its init block for one `PackageManager.hasSystemFeature(FEATURE_CAMERA_CONCURRENT)` check (not stored as a field, no leak risk).
+
+This shape replaces an earlier layout where six different classes (the use cases above + `StartCameraUseCase`) each injected Context and threaded it through to `CameraProviderRepository.awaitProvider(context)` or to MediaStore inserts. The current shape keeps the Context footprint to the two repos that legitimately own it.
+
+## Permission / API annotations
+
+`@RequiresPermission(RECORD_AUDIO)` is on every site that touches `AudioRecord` / `MediaRecorder` (5 sites: `CameraViewModel.toggleRecording`, both record-toggle use cases, `DualVideoEncoder.start` and `.setupAudio`). Lint does not follow control flow into `MainActivity`'s accompanist-permissions gate; the annotation is what stops `MissingPermission` lint errors at the call site.
+
+`@RequiresPermission(CAMERA)` is **not** added anywhere. CameraX's own `bindToLifecycle` is not lint-annotated either; the convention is to suppress at the bind site with `@SuppressLint("MissingPermission")` (see `DualCameraSession.start`) rather than annotate the chain. CAMERA is verified once at activity entry through the same permission gate.
+
+`@RequiresApi(Build.VERSION_CODES.O)` is on `DualVideoEncoder.start` and `.setupMuxer` because `MediaMuxer(FileDescriptor, int)` and the `MediaStore.Video.Media.IS_PENDING` column are API 26+ / 29+. `minSdk = 24`, so a runtime gate is required — annotation alone documents the contract but does not stop execution. The gate lives in **two places**:
+
+1. `CameraViewModel.toggleDualCamera()` — early-returns with snackbar "Dual recording requires Android 8.0+" so the user can't even flip the dual switch on pre-O.
+2. `ToggleDualRecordingUseCase.invoke()` — defensive early-return with `Result.Failed("Dual recording requires Android 8.0+")` if the toggle is somehow already on.
 
 ## What stays in the ViewModel
 
@@ -104,8 +134,9 @@ Each use case is a `class` with `@Inject constructor`, dependencies as ctor args
 ```kotlin
 val fakeProviderRepo = FakeCameraProviderRepository()
 val fakeSessionRepo = DefaultCameraSessionRepository()    // safe to use real one
+val fakeMediaStore = FakeMediaStoreGateway()              // or real with Robolectric
 val testDispatcher = UnconfinedTestDispatcher()
-val useCase = CapturePhotoUseCase(fakeSessionRepo, context, testDispatcher)
+val useCase = CapturePhotoUseCase(fakeSessionRepo, fakeMediaStore, testDispatcher)
 
 fakeSessionRepo.setSingleCameraBinding(fakeCamera, fakeImageCapture, null)
 val result = useCase()                                     // synchronous because TestDispatcher
@@ -116,7 +147,7 @@ No Hilt needed for unit tests. The VM is still Hilt-injected but the use cases m
 
 ## Adding a new camera action
 
-1. Add `Foo` use case in `ui/features/camera/usecase/Foo.kt` with `@Inject constructor`. Pull state from `CameraSessionRepository`; wrap blocking work in `withContext(@IoDispatcher)`.
+1. Add `Foo` use case in `ui/features/camera/usecase/Foo.kt` with `@Inject constructor`. Pull state from `CameraSessionRepository`; inject `MediaStoreGateway` if you need to write to MediaStore; wrap blocking work in `withContext(@IoDispatcher)`. **Do not** inject raw `@ApplicationContext` — extend the gateway instead if you need a new MediaStore operation.
 2. Add a method to `CameraViewModel` that does `viewModelScope.launch { foo() }`.
 3. Bind the method into `CameraScreen`'s `ModeSelectorRow` (or wherever the trigger lives).
 4. No DI changes — `@Inject constructor` is auto-wired.

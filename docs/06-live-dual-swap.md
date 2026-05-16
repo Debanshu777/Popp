@@ -221,7 +221,7 @@ The encoder MediaFormat dims are passed into `DualVideoEncoder` per recording ra
 
 ```kotlin
 class DualVideoEncoder(
-    contentResolver: ContentResolver,
+    private val mediaStore: MediaStoreGateway,
     orientationDegrees: Int,    // always 0 from the new ViewModel
     private val videoWidth: Int,
     private val videoHeight: Int,
@@ -236,17 +236,28 @@ Three threads:
 - **Audio capture+encode** (`audioLoop`): `AudioRecord` (PCM 16 mono 44.1kHz) → `MediaCodec(AAC)` input buffers, drained into the muxer.
 - **Muxer ops**: serialized through `synchronized(muxerLock) { … }`. The muxer can't `start()` until both tracks (video + audio) have reported their output formats, so `maybeStartMuxer()` checks both indices.
 
-Output goes through `MediaStore` like the rest of Popp's media:
+Output goes through `MediaStore` like the rest of Popp's media — via the shared `MediaStoreGateway`, which handles the ContentValues + insert + `openFileDescriptor` + Q-only `IS_PENDING` flag in one call:
 
 ```kotlin
-val uri = contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, contentValues)
-val pfd = contentResolver.openFileDescriptor(uri, "rw")
-muxer = MediaMuxer(pfd.fileDescriptor, MUXER_OUTPUT_MPEG_4).apply {
+val pending = mediaStore.insertPendingVideo(name)
+    ?: error("MediaStore insert returned null")
+outputUri = pending.uri
+fd = pending.fd
+muxer = MediaMuxer(pending.fd.fileDescriptor, MUXER_OUTPUT_MPEG_4).apply {
     setOrientationHint(orientationDegrees)   // 0 — see "Encoder dims" above
 }
 ```
 
-Filename keeps the `MediaConstants.VIDEO_PREFIX` (`POPP_VID_`) convention, so the existing gallery `LIKE` clause picks the file up unchanged. `IS_PENDING` is flipped on cleanup so the file appears atomically.
+On cleanup, `mediaStore.finalizePendingVideo(uri)` flips `IS_PENDING=0` (Q+) so the row becomes visible. Pre-Q the flip is a no-op — the row is already visible from insert. Filename keeps the `MediaConstants.VIDEO_PREFIX` (`POPP_VID_`) convention, so the existing gallery `LIKE` clause picks the file up unchanged.
+
+## API 26 gate
+
+`MediaMuxer(FileDescriptor, int)` and the `IS_PENDING` column on `MediaStore.Video.Media` are both API 26+ / 29+ surfaces. `minSdk = 24`, so `DualVideoEncoder.start` and `.setupMuxer` carry `@RequiresApi(Build.VERSION_CODES.O)` and the **call chain** enforces it at runtime in two places:
+
+- `CameraViewModel.toggleDualCamera()` — blocks the user from even flipping the switch on pre-O, with snackbar "Dual recording requires Android 8.0+".
+- `ToggleDualRecordingUseCase.invoke()` — defensive early-return with `Result.Failed("Dual recording requires Android 8.0+")` in case the toggle was somehow already on.
+
+`@RequiresApi` documents the contract; the runtime gate is what actually prevents a `NoSuchMethodError` on API 24/25 devices.
 
 ## What the ViewModel owns
 

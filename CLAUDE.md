@@ -7,12 +7,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 Topic-specific narrative docs live under `docs/`. Read the relevant one BEFORE editing the matching subsystem — they explain the *why* and the non-obvious constraints that aren't visible from the code alone.
 
 - `docs/01-camera-preview.md` — `SurfaceRequest` ↔ `CameraXViewfinder` bridge, `LifecycleStartEffect` rebind keys (Photo↔Video does NOT rebind), `CameraInfo.torchState`/`zoomState` observers.
-- `docs/02-photo-and-video-capture.md` — `ImageCapture.OutputFileOptions` + `MediaStoreOutputOptions` paths, `POP_IMG_` / `POPP_VID_` prefix contract, gallery `LIKE` filter.
+- `docs/02-photo-and-video-capture.md` — `ImageCapture.OutputFileOptions` + `MediaStoreOutputOptions` paths through `MediaStoreGateway`, `POP_IMG_` / `POPP_VID_` prefix contract, gallery `LIKE` filter.
 - `docs/03-concurrent-camera.md` — `ConcurrentCamera.SingleCameraConfig` × 2 sharing ONE `UseCaseGroup`, `CompositionSettings` fill vs PiP, 720p cap, no `ImageCapture` in dual. **Superseded by doc 06 in current code** — kept for historical context.
 - `docs/04-concurrent-video-recording.md` — composited Preview surface IS the encoder input, single MP4 output, why no `MediaMuxer`/FFmpeg needed. **Superseded by doc 06 in current code** — kept for historical context.
 - `docs/05-permissions.md` — Accompanist `MultiplePermissionsState` gate, `PermissionEnum` sealed-style queue, optional-perm drop-on-decline, two SDK-split lists must stay in sync.
 - `docs/06-live-dual-swap.md` — GLES + MediaCodec composite pipeline replacing `ConcurrentCamera`. Two `SurfaceTexture`s, one shader, two eglSurfaces (preview + encoder) sharing one EGL context. Live primary/PiP swap mid-recording lands seamlessly in saved MP4. Files: `ui/features/camera/dual/{DualCameraRenderer, DualCameraSession, DualVideoEncoder, DualPreviewSurface}.kt`.
-- `docs/07-usecase-architecture.md` — Per-action use cases + `CameraSessionRepository` + `CameraProviderRepository`. ViewModels are UI orchestrators only; all blocking work hops to `@IoDispatcher` inside use cases; CameraX binds hop to `Dispatchers.Main.immediate`. DI: `di/DispatcherModule.kt`, `di/CameraDataModule.kt`, qualifiers in `di/qualifiers/Dispatchers.kt`.
+- `docs/07-usecase-architecture.md` — Per-action use cases + `CameraSessionRepository` + `CameraProviderRepository` + `MediaStoreGateway`. ViewModels are UI orchestrators only; all blocking work hops to `@IoDispatcher` inside use cases; CameraX binds hop to `Dispatchers.Main.immediate`. `@ApplicationContext` is injected in only two places (`DefaultCameraProviderRepository`, `MediaStoreGateway`); use cases never take raw `Context`. DI: `di/DispatcherModule.kt`, `di/CameraDataModule.kt`, qualifiers in `di/qualifiers/Dispatchers.kt`.
 
 When introducing a new subsystem worth a deep-dive (e.g. gallery internals, Navigation3 backstack, theming), add a new doc under `docs/` and link it here.
 
@@ -47,7 +47,7 @@ Single-Activity Compose app. Entry = `MainActivity` → `PoppTheme` → permissi
 - `di/CameraDataModule.kt` — binds `DefaultCameraProviderRepository → CameraProviderRepository` and `DefaultCameraSessionRepository → CameraSessionRepository` (`@Singleton`).
 - `di/DispatcherModule.kt` — provides `@IoDispatcher`/`@DefaultDispatcher CoroutineDispatcher` (qualifiers in `di/qualifiers/Dispatchers.kt`).
 
-Use cases are auto-injected via `@Inject constructor` — no module needed. ViewModels are `@HiltViewModel` and consumed in Composables via `hiltViewModel()`.
+Use cases are auto-injected via `@Inject constructor` — no module needed. `MediaStoreGateway` (`data/media/`) is also `@Inject constructor` + `@Singleton`, no module binding. ViewModels are `@HiltViewModel` and consumed in Composables via `hiltViewModel()`. `@ApplicationContext Context` injection is limited to `DefaultCameraProviderRepository`, `MediaStoreGateway`, and `LocalMediaRepository` — use cases never inject raw `Context`.
 
 **Camera pipeline.** UI orchestration in `ui/features/camera/CameraViewModel.kt`; all hardware/session work in `ui/features/camera/usecase/*.kt` use cases backed by `data/camera/CameraSessionRepository` (singleton flow of live handles) and `data/camera/CameraProviderRepository` (thin wrapper around CameraX `ProcessCameraProvider`). Use cases own threading: blocking work `withContext(@IoDispatcher)`, CameraX binds `withContext(Dispatchers.Main.immediate)`. ViewModel stays on `viewModelScope`. `CameraScreen` drives lifecycle through `LifecycleStartEffect(useFront, useDualCamera)`. Snackbar messages flow through a `Channel(CONFLATED)`. Modes (`Photo`/`Video`) defined in `CameraMode.kt`; the FAB action switches on `selectedMode`. See `docs/06-live-dual-swap.md` for the GL composite pipeline and `docs/07-usecase-architecture.md` for the use-case layout.
 
@@ -64,7 +64,7 @@ com.debanshu777.popp
 ├── MainActivity, PoppApplication
 ├── data
 │   ├── camera        — CameraProviderRepository, CameraSessionRepository, CameraSessionState, DualPreviewTarget
-│   └── media         — MediaRepository, LocalMediaRepository, MediaDescriptor, MediaConstants
+│   └── media         — MediaRepository, LocalMediaRepository, MediaStoreGateway, MediaDescriptor, MediaConstants
 ├── di                — Hilt modules (MediaModule, CameraDataModule, DispatcherModule, qualifiers/)
 ├── navigation        — NavigableScreen, NavigationExtensions
 └── ui

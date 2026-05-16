@@ -3,6 +3,7 @@ package com.debanshu777.popp.ui.features.camera
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
 import android.view.Surface
 import androidx.annotation.OptIn
@@ -219,6 +220,12 @@ class CameraViewModel @Inject constructor(
         }
         if (!_uiState.value.isConcurrentCameraSupported) {
             _snackbarMessage.trySend("Dual camera not supported on this device")
+            return
+        }
+        // Dual encoder uses MediaMuxer(FileDescriptor, int) + IS_PENDING — both API 26+
+        // surfaces. minSdk is 24, so block the toggle on pre-O to avoid a downstream crash.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            _snackbarMessage.trySend("Dual recording requires Android 8.0+")
             return
         }
         _uiState.update { it.copy(useDualCamera = !it.useDualCamera) }

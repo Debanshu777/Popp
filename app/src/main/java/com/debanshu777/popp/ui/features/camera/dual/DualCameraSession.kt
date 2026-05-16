@@ -1,7 +1,6 @@
 package com.debanshu777.popp.ui.features.camera.dual
 
 import android.annotation.SuppressLint
-import android.content.ContentResolver
 import android.net.Uri
 import android.os.Looper
 import android.util.Log
@@ -18,6 +17,7 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.lifecycle.LifecycleOwner
+import com.debanshu777.popp.data.media.MediaStoreGateway
 
 private const val TAG = "DualCameraSession"
 
@@ -221,7 +221,7 @@ class DualCameraSession {
     }
 
     fun startRecording(
-        contentResolver: ContentResolver,
+        mediaStore: MediaStoreGateway,
         orientationDegrees: Int,
         onFinished: (Uri?) -> Unit
     ): DualVideoEncoder? {
@@ -232,7 +232,7 @@ class DualCameraSession {
             renderer.viewportPixelWidth,
             renderer.viewportPixelHeight
         )
-        val encoder = DualVideoEncoder(contentResolver, orientationDegrees, encW, encH)
+        val encoder = DualVideoEncoder(mediaStore, orientationDegrees, encW, encH)
         encoder.onFinished = onFinished
         if (!encoder.start()) return null
         val surface = encoder.inputSurface ?: return run {

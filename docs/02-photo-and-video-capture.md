@@ -24,30 +24,21 @@ val videoCaptureUseCase = VideoCapture.withOutput(recorder)
 
 ## Photo: ContentValues + OutputFileOptions
 
-Popp writes to `MediaStore.Images.Media.EXTERNAL_CONTENT_URI` under `RELATIVE_PATH = DCIM/Popp`. The orientation is captured from the current display rotation so the saved JPEG carries the right metadata.
+Popp writes to `MediaStore.Images.Media.EXTERNAL_CONTENT_URI` under `RELATIVE_PATH = DCIM/Popp`. The orientation is captured from the current display rotation so the saved JPEG carries the right metadata. The ContentValues + `OutputFileOptions.Builder` scaffolding lives in `MediaStoreGateway.imageOutputOptions(name, orientation)` — the use case just asks for options and hands them to `takePicture`.
 
 ```kotlin
+// CapturePhotoUseCase
 val name = "${MediaConstants.IMAGE_PREFIX}${System.currentTimeMillis()}.jpg"
 //                       ^ "POP_IMG_"
+val orientation = sessionRepository.state.value.displayRotationDegrees
 
-val contentValues = ContentValues().apply {
-    put(MediaStore.Images.Media.DISPLAY_NAME, name)
-    put(MediaStore.Images.Media.MIME_TYPE,    "image/jpeg")
-    put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/Popp")
-    put(MediaStore.Images.Media.DATE_TAKEN,   System.currentTimeMillis())
-    put(MediaStore.Images.Media.DATE_ADDED,   System.currentTimeMillis() / 1000)
-    put(MediaStore.Images.Media.ORIENTATION,  orientation)
+val outputOptions = withContext(ioDispatcher) {
+    mediaStore.imageOutputOptions(name, orientation)
 }
-
-val outputOptions = ImageCapture.OutputFileOptions.Builder(
-    context.contentResolver,
-    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-    contentValues
-).build()
 
 capture.takePicture(
     outputOptions,
-    ContextCompat.getMainExecutor(context),
+    mediaStore.mainExecutor,
     object : ImageCapture.OnImageSavedCallback {
         override fun onImageSaved(output: ImageCapture.OutputFileResults) { /* snackbar */ }
         override fun onError(exception: ImageCaptureException) { /* map error → snackbar */ }
@@ -55,34 +46,45 @@ capture.takePicture(
 )
 ```
 
-`takePicture` is fire-and-forget; the callback runs on the main executor so snackbar updates don't need an extra hop.
+Under the hood, `mediaStore.imageOutputOptions(...)` builds:
+
+```kotlin
+val values = ContentValues().apply {
+    put(MediaStore.Images.Media.DISPLAY_NAME, name)
+    put(MediaStore.Images.Media.MIME_TYPE,    "image/jpeg")
+    put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/Popp")
+    put(MediaStore.Images.Media.DATE_TAKEN,   System.currentTimeMillis())
+    put(MediaStore.Images.Media.DATE_ADDED,   System.currentTimeMillis() / 1000)
+    put(MediaStore.Images.Media.ORIENTATION,  orientationDegrees)
+}
+ImageCapture.OutputFileOptions.Builder(
+    contentResolver,
+    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+    values,
+).build()
+```
+
+The same gateway exposes `mainExecutor` so the use case doesn't need a `Context` of its own. `takePicture` is fire-and-forget; the callback runs on the main executor so snackbar updates don't need an extra hop.
 
 ## Video: MediaStoreOutputOptions + Recorder
 
-Same idea, different MediaStore table and a different builder. The `Recorder` is already attached to the bound `VideoCapture`; you just `prepareRecording` a fresh output for each session.
+Same idea, different MediaStore table and a different builder. The `Recorder` is already attached to the bound `VideoCapture`; you just `prepareRecording` a fresh output for each session. The gateway hides the `Context` parameter that CameraX's `prepareRecording(context, options)` requires.
 
 ```kotlin
+// ToggleVideoRecordingUseCase
 val name = "${MediaConstants.VIDEO_PREFIX}${System.currentTimeMillis()}.mp4"
 //                       ^ "POPP_VID_"
 
-val contentValues = ContentValues().apply {
-    put(MediaStore.Video.Media.DISPLAY_NAME, name)
-    put(MediaStore.Video.Media.MIME_TYPE,    "video/mp4")
-    put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/Popp")
-    put(MediaStore.Video.Media.DATE_TAKEN,   System.currentTimeMillis())
-    put(MediaStore.Video.Media.DATE_ADDED,   System.currentTimeMillis() / 1000)
+val outputOptions = withContext(ioDispatcher) {
+    mediaStore.videoOutputOptions(name)
 }
 
-val outputOptions = MediaStoreOutputOptions.Builder(
-    context.contentResolver,
-    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-).setContentValues(contentValues).build()
-
-val recording = capture.output
-    .prepareRecording(context, outputOptions)
+val recording = mediaStore.prepareVideoRecording(capture, outputOptions)
     .withAudioEnabled()
-    .start(ContextCompat.getMainExecutor(context)) { /* event listener */ }
+    .start(mediaStore.mainExecutor) { /* event listener */ }
 ```
+
+`mediaStore.videoOutputOptions(...)` builds the same `MediaStoreOutputOptions.Builder(contentResolver, EXTERNAL_CONTENT_URI).setContentValues(values).build()` shape shown for photos, against `MediaStore.Video.Media`. `mediaStore.prepareVideoRecording(capture, options)` is a one-line wrapper around `capture.output.prepareRecording(context, options)` — the only reason it exists is to keep `Context` out of the use case.
 
 The returned `Recording` handle is stashed in a `MutableStateFlow<Recording?>` so the UI knows whether the FAB should show "stop" vs "record", and the next tap calls `recording.stop()` to flush and finalize the MP4.
 
@@ -122,7 +124,17 @@ object MediaConstants {
 }
 ```
 
-Yes, the prefixes are inconsistent. `POPP_VID_` was added later and predates a rename of `POP_IMG_`. Both are baked into already-saved files on real users' devices, so they stay.
+`MediaStoreGateway` adds one more:
+
+```kotlin
+const val RELATIVE_PATH = "DCIM/Popp"
+```
+
+Yes, the file-name prefixes are inconsistent. `POPP_VID_` was added later and predates a rename of `POP_IMG_`. Both are baked into already-saved files on real users' devices, so they stay.
+
+## Where Context lives (and doesn't)
+
+`Context` does **not** get threaded through capture use cases. `CapturePhotoUseCase` and `ToggleVideoRecordingUseCase` both inject `MediaStoreGateway` instead — the gateway holds the singleton `@ApplicationContext` and exposes only what the use case actually needs: `imageOutputOptions(name, orientation)`, `videoOutputOptions(name)`, `prepareVideoRecording(capture, options)`, `mainExecutor`. The dual-recording path uses the same gateway through `DualVideoEncoder` (see `docs/06-live-dual-swap.md`).
 
 ## Future blog angle
 

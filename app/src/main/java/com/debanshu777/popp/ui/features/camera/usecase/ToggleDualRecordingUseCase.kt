@@ -1,11 +1,11 @@
 package com.debanshu777.popp.ui.features.camera.usecase
 
 import android.Manifest
-import android.content.Context
+import android.os.Build
 import androidx.annotation.RequiresPermission
 import com.debanshu777.popp.data.camera.CameraSessionRepository
+import com.debanshu777.popp.data.media.MediaStoreGateway
 import com.debanshu777.popp.ui.features.camera.dual.DualVideoEncoder
-import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 
 /**
@@ -13,12 +13,17 @@ import javax.inject.Inject
  * Otherwise start a new one. The dual session itself must already be bound (set via
  * [StartCameraUseCase] → BindDualCamera path). Failure surfaces via [Result.Failed].
  *
+ * SDK gate: [DualVideoEncoder] uses `MediaMuxer(FileDescriptor, int)` and
+ * `MediaStore.Video.Media.IS_PENDING` — both API 26+ / API 29+ surfaces. minSdk is 24, so a
+ * runtime check is required (`@RequiresApi` only documents; lint alone does not stop
+ * execution). Early-return with a snackbar on pre-O devices.
+ *
  * No IO dispatcher: `DualVideoEncoder.start` does its own threading (HandlerThread for video
  * + audio loops). MediaStore insert lives inside the encoder, also threaded.
  */
 class ToggleDualRecordingUseCase @Inject constructor(
     private val sessionRepository: CameraSessionRepository,
-    @param:ApplicationContext private val context: Context,
+    private val mediaStore: MediaStoreGateway,
 ) {
     sealed interface Result {
         data class Started(val encoder: DualVideoEncoder) : Result
@@ -28,6 +33,10 @@ class ToggleDualRecordingUseCase @Inject constructor(
 
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
     operator fun invoke(): Result {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return Result.Failed("Dual recording requires Android 8.0+")
+        }
+
         val state = sessionRepository.state.value
         val session = state.dualSession
             ?: return Result.Failed("Dual camera not ready")
@@ -45,7 +54,7 @@ class ToggleDualRecordingUseCase @Inject constructor(
         return try {
             // Encoder buffer is drawn display-upright, so MP4 needs no playback rotation.
             val encoder = session.startRecording(
-                contentResolver = context.contentResolver,
+                mediaStore = mediaStore,
                 orientationDegrees = 0,
                 onFinished = { _ ->
                     // Encoder ended on its own (e.g. error) — clear handle so the next tap
