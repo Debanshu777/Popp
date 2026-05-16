@@ -5,7 +5,12 @@ import android.view.Surface
 import androidx.annotation.OptIn
 import androidx.camera.compose.CameraXViewfinder
 import androidx.camera.core.ExperimentalZeroShutterLag
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -13,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cameraswitch
@@ -63,7 +69,9 @@ import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.debanshu777.popp.ui.features.camera.dual.DualLayout
 import com.debanshu777.popp.ui.features.camera.dual.DualPreviewSurface
+import com.debanshu777.popp.ui.features.camera.dual.PipDragOverlay
 
 @OptIn(ExperimentalZeroShutterLag::class)
 @SuppressLint("MissingPermission")
@@ -138,11 +146,35 @@ fun CameraScreen(
         if (uiState.useDualCamera) {
             // GL composite path — own SurfaceView feeds renderer, which composites both
             // cameras into a single texture. Live primary/PiP swap is a renderer flag flip.
-            DualPreviewSurface(
-                onSurfaceReady = viewModel::onDualPreviewSurfaceReady,
-                onSurfaceChanged = viewModel::onDualPreviewSurfaceChanged,
-                onSurfaceDestroyed = viewModel::onDualPreviewSurfaceDestroyed
-            )
+            // PipDragOverlay sits in the SAME bounds (padding+clip applied to the Box wrapper
+            // so the overlay's canvas-normalized math matches what the renderer draws).
+            // Tap on empty area cycles composite layout (PIP rect → circle → vsplit → hsplit
+            // → reaction strip). Tap gesture lives on the OUTER Box so PiP-layout taps land
+            // on the secondary feed go to the drag overlay instead (overlay sits on top).
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(bottom = 48.dp)
+                    .clip(RoundedCornerShape(20.dp))
+                    .pointerInput(Unit) {
+                        detectTapGestures(onTap = { viewModel.cycleDualLayout() })
+                    }
+            ) {
+                DualPreviewSurface(
+                    onSurfaceReady = viewModel::onDualPreviewSurfaceReady,
+                    onSurfaceChanged = viewModel::onDualPreviewSurfaceChanged,
+                    onSurfaceDestroyed = viewModel::onDualPreviewSurfaceDestroyed
+                )
+                if (uiState.dualLayout.supportsPipGesture) {
+                    PipDragOverlay(
+                        pipNormCenterX = uiState.pipNormCenterX,
+                        pipNormCenterY = uiState.pipNormCenterY,
+                        pipNormW = uiState.pipNormW,
+                        onPlacementLive = viewModel::setPipPlacementLive,
+                        onPlacementCommit = viewModel::commitPipPlacement,
+                    )
+                }
+            }
         } else {
             surfaceRequest?.let { request ->
                 CameraXViewfinder(

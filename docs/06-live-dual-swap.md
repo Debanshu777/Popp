@@ -105,19 +105,95 @@ Matrix.multiplyMM(result, 0, stMatrix, 0, local, 0)
 
 The crop above runs against the **placement rect's aspect**, not the canvas aspect. That matters for PiP: primary fills the canvas (placementAspect = canvasW/canvasH), PiP fills a smaller rect with its own aspect (we hardcode 9:16). Each layer gets its own crop computed against its own rect — no preview-vs-MP4 framing drift caused by canvas-aspect leakage.
 
-## PiP placement (matches legacy `CompositionSettings`)
+## PiP placement (drag + pinch, off the recomposition path)
 
-```kotlin
-val pipNormW = 0.35f                  // 35% of canvas width
-val pipAspectFixed = 9f / 16f         // portrait rect — matches camera aspect
-val pipMargin = 0.03f
-val pipNormH = (canvasW * pipNormW) / (canvasH * pipAspectFixed)
-// Bottom-right anchor with margin; clip-space Y is +1 at TOP, -1 at BOTTOM.
-val pipCenterClipX = 2f * (1f - pipMargin - pipNormW/2f) - 1f
-val pipCenterClipY = 2f * (pipMargin + pipNormH/2f) - 1f
+Original implementation hardcoded the PiP rect at bottom-right (35% canvas width, 3% margin, 9:16 portrait). The user-facing version lets you drag it anywhere on the canvas and pinch to resize between 20%–55% of canvas width. It still snaps to the nearest corner on release.
+
+The constraint that shapes the design: **gesture state CANNOT round-trip through Compose state on the hot path**. Routing every pointer event through `_uiState.update { … }` recomposes `CameraScreen` once per finger frame; with the GL composite already pushing two surfaces, that adds enough Compose work to make the drag visibly choppy.
+
+### Three-layer state split
+
+```
+PipDragOverlay (LOCAL: var localCx/Cy/W)         ← pointer event mutates here, layout phase reads
+        │ onPlacementLive(cx, cy, w)              ← per-frame
+        ▼
+CameraViewModel.setPipPlacementLive(…)
+        │ no _uiState write, no recompose
+        ▼
+DualCameraSession.setPipPlacement(…)
+        │ writes 3 @Volatile fields
+        ▼
+DualCameraRenderer.pipNormCenterX / Y / pipNormW  ← read each draw on the render thread
+        │
+        ▼ both preview AND encoder draws use the SAME field reads
+        ▼
+[preview surface] + [encoder surface]              ← drag lands in MP4 mid-record
 ```
 
-PiP is positioned in **normalized output rect** (a fraction of the canvas), not absolute clip space. Because both preview and encoder canvases share the SAME pixel aspect (see "Encoder dims" below), the same normalized rect renders to the same shape on both surfaces → preview PiP and MP4 PiP are visually identical.
+Only on gesture release does `onPlacementCommit(…)` fire, which is the one recomposition per gesture — it updates `CameraUiState.pipNormCenterX/Y/W` so the overlay's hit box reflects the snapped position on next pointer-down.
+
+### Renderer side: clamp at draw time
+
+```kotlin
+// DualCameraRenderer — fields driven from UI thread, read on GL thread
+@Volatile var pipNormCenterX: Float = 1f - PIP_DEFAULT_MARGIN - PIP_DEFAULT_NORM_W / 2f
+@Volatile var pipNormCenterY: Float = 1f - PIP_DEFAULT_MARGIN - PIP_DEFAULT_NORM_W / 2f
+@Volatile var pipNormW: Float = PIP_DEFAULT_NORM_W
+
+// drawToSurface:
+val pipNormWLocal = pipNormW.coerceIn(PIP_MIN_NORM_W, PIP_MAX_NORM_W)
+val canvasAspectF = width.toFloat() / height.toFloat()
+val pipNormH = (canvasAspectF * pipNormWLocal) / PIP_ASPECT_W_OVER_H  // 9:16
+val halfW = pipNormWLocal / 2f
+val halfH = pipNormH / 2f
+val cxClamped = pipNormCenterX.coerceIn(halfW, 1f - halfW)
+val cyClamped = pipNormCenterY.coerceIn(halfH, 1f - halfH)
+// Clip-space: y in [-1,1] BOTTOM→TOP, so flip Y from top-left-origin normalized.
+val pipCenterClipX = 2f * cxClamped - 1f
+val pipCenterClipY = 2f * (1f - cyClamped) - 1f
+```
+
+Width AND center are clamped at draw time, not only in UI — a stale or buggy caller can't push PiP off-canvas. Height stays derived to keep the rect's pixel aspect at `PIP_ASPECT_W_OVER_H` (9:16 portrait, matching the camera buffer's display-upright aspect → secondary frame fills with no UV crop). Bounds live as top-level consts (`PIP_MIN_NORM_W`, `PIP_MAX_NORM_W`, `PIP_DEFAULT_NORM_W`, `PIP_DEFAULT_MARGIN`, `PIP_ASPECT_W_OVER_H`) so the overlay imports the same numbers the renderer enforces.
+
+Because both preview and encoder canvases share the SAME pixel aspect (see "Encoder dims" below), the same normalized rect renders identically to both surfaces — drag during recording lands in the MP4 frame-for-frame.
+
+### Overlay side: layout-phase reads, no recompose during drag
+
+`PipDragOverlay` lives inside the SAME `Box` that wraps `DualPreviewSurface`, so the overlay's canvas dims (from `BoxWithConstraints.constraints`) exactly equal the renderer's viewport dims — no geometric drift between hit-box math and pixel math. Critical: the padding + clip moved OUT of `DualPreviewSurface` and ONTO the wrapping Box so both children share the same bounds.
+
+```kotlin
+// CameraScreen — both children inside one bounded Box
+Box(
+    Modifier.fillMaxSize().padding(bottom = 48.dp).clip(RoundedCornerShape(20.dp))
+) {
+    DualPreviewSurface(onSurfaceReady = …, …)
+    PipDragOverlay(
+        pipNormCenterX = uiState.pipNormCenterX,
+        pipNormCenterY = uiState.pipNormCenterY,
+        pipNormW = uiState.pipNormW,
+        onPlacementLive = viewModel::setPipPlacementLive,
+        onPlacementCommit = viewModel::commitPipPlacement,
+    )
+}
+```
+
+Inside the overlay, gesture state is `remember { mutableFloatStateOf(…) }` — but the size + offset are computed inside `Modifier.layout { … }`, NOT inside a Composable body. **Float state reads inside `layout {}` invalidate layout, not composition.** That's the trick: drag mutates `localCx/Cy/W`, the layout phase re-measures the hit box, the GL renderer redraws, but `PipDragOverlay`/`CameraScreen` never recompose. One recomposition per gesture (commit on release), not one per finger frame.
+
+Pinch is computed from two-finger distance ratio against the previous frame (`hypot(curD)/hypot(prevD)`), clamped to `[PIP_MIN_NORM_W, PIP_MAX_NORM_W]`. Pan is the average position-change of all pressed pointers. Both modes write to the same three local floats, then push to the renderer.
+
+### Snap-on-release
+
+On the last pointer-up, the overlay picks the nearest corner by quadrant of the released center, animates `Animatable` x and y to the snap target with `spring()`, and pushes each interpolated value to the renderer per frame so the rendered PiP slides with the hit box. After Y settles, `onPlacementCommit(snapCx, snapCy, localW)` is called — one UiState write per gesture.
+
+The animation also starts from `animCx.snapTo(localCx)` so an interrupted snap can be grabbed and re-flung mid-animation (the gesture loop calls `animCx.stop(); animCy.stop()` on the next down event).
+
+### First-canvas seed
+
+The default `CameraUiState` PiP center is approximate — the rect's height depends on the canvas aspect, which UiState can't know. A `LaunchedEffect(canvasAspect)` inside `PipDragOverlay` runs once per canvas-size change and re-seeds the center to the canonical bottom-right anchor (`PIP_DEFAULT_MARGIN + halfW/halfH`) iff the current center falls outside the canvas with the current width. It then calls `onPlacementCommit(…)` so UiState matches truth from frame 1 onward.
+
+### Why no visible border
+
+An overlay border drawn over the GL-composited PiP introduced a 2dp drift that made the rect look misaligned with the underlying pixels (Compose dp rounding vs renderer pixel dims). The hit zone is the full PiP rect — touch anywhere on the secondary feed grabs it. The GL composite already draws the PiP quad with sharp edges; no overlay decoration needed.
 
 ## The renderer (`DualCameraRenderer`)
 
@@ -293,7 +369,9 @@ fun setDisplayRotation(degrees: Int) {
 
 ## Compose preview surface
 
-`DualPreviewSurface` wraps `SurfaceView` in `AndroidView`. Modifier chain matches single-cam path (`fillMaxSize().padding(bottom=48.dp).clip(RoundedCornerShape(20.dp))`) — no `aspectRatio()` lock. The renderer adapts to whatever pixel dims the SurfaceView ends up with, and the encoder is sized to match at record-start, so there's no "force a 9:16 box and letterbox black bars on a 9:18.5 phone" surprise.
+`DualPreviewSurface` wraps `SurfaceView` in `AndroidView` and **does not** clip or pad itself — the caller controls layout so `PipDragOverlay` can stack inside the SAME bounds. The padding + rounded clip live on the wrapping `Box` in `CameraScreen` (`fillMaxSize().padding(bottom=48.dp).clip(RoundedCornerShape(20.dp))`); both children inherit those bounds. No `aspectRatio()` lock. The renderer adapts to whatever pixel dims the SurfaceView ends up with, and the encoder is sized to match at record-start, so there's no "force a 9:16 box and letterbox black bars on a 9:18.5 phone" surprise.
+
+If you ever re-introduce padding inside `DualPreviewSurface`, the overlay hit-box will drift from the rendered PiP rect — the overlay's `BoxWithConstraints` measures the parent Box, not the inner SurfaceView. Keep layout decoration on the parent.
 
 ```kotlin
 override fun surfaceChanged(holder, format, width, height) {
@@ -325,6 +403,10 @@ If preview is fine but recorded MP4 is rotated → check `setOrientationHint` va
 If PiP frames differently in preview vs MP4 → encoder dims aren't matching viewport pixel aspect. Check `computeEncoderDims` in `DualCameraSession`.
 
 If preview goes black after rotating the device → SurfaceHolder gave us a new Surface and the renderer didn't re-create its eglSurface. Check `onPreviewSurface` is being called from `ViewModel.onDualPreviewSurfaceReady` on every callback (not just the first).
+
+If PiP drag feels choppy → someone wired the live gesture path through `_uiState.update { … }`. The hot path is `localFloat → renderer @Volatile`; only commit-on-release touches UiState. Check `CameraViewModel.setPipPlacementLive` does NOT write `_uiState`.
+
+If the PiP hit box drifts off the visible rect → padding/clip got re-added inside `DualPreviewSurface`, or the wrapping `Box` in `CameraScreen` no longer holds the modifier chain. Both children MUST share the same bounded parent.
 
 ## Future blog angle
 

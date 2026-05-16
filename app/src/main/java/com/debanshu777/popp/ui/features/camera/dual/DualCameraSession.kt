@@ -186,6 +186,28 @@ class DualCameraSession {
     }
 
     /**
+     * Switch composite layout (PiP rect / circle / split / strip). Volatile field write, read
+     * on next renderer frame. No rebind, no encoder reset. Caller is responsible for blocking
+     * this while a recording is in flight — geometry change mid-stream would distort the saved
+     * MP4 differently from preview (encoder dims are dim-locked at record-start).
+     */
+    fun setLayout(layout: DualLayout) {
+        renderer.layout = layout
+    }
+
+    /**
+     * Update PiP placement. Coords normalized [0,1] in canvas space (top-left origin);
+     * [normW] is fraction of canvas width. Renderer clamps both center and width — caller
+     * doesn't need to. Volatile field writes, no rebind, no encoder reset; mid-record drag
+     * lands seamlessly in the saved MP4 (same draw fields drive both targets).
+     */
+    fun setPipPlacement(normCenterX: Float, normCenterY: Float, normW: Float) {
+        renderer.pipNormCenterX = normCenterX
+        renderer.pipNormCenterY = normCenterY
+        renderer.pipNormW = normW
+    }
+
+    /**
      * Display rotation in degrees (0/90/180/270). Pushed into each [Preview]'s
      * `targetRotation` so CameraX rotates the buffer to display-upright before delivering it
      * to the SurfaceTexture. The renderer no longer rotates UVs locally — see

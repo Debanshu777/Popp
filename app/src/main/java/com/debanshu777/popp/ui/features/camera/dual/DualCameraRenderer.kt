@@ -47,6 +47,31 @@ class DualCameraRenderer {
     var backPrimary: Boolean = true
 
     /**
+     * Active composite layout. Read once per frame by [drawToSurface] and dispatched to a
+     * layout-specific draw routine. Same field drives BOTH preview and encoder draws so a tap
+     * lands in the saved MP4 if changed pre-record (changes are blocked while recording).
+     */
+    @Volatile
+    var layout: DualLayout = DualLayout.PIP_RECT
+
+    /**
+     * PiP placement in canvas-normalized coords. Coords are TOP-LEFT origin: (0,0)=top-left,
+     * (1,1)=bottom-right of the visible canvas. [pipNormW] is fraction of canvas width; height
+     * derived to keep [PIP_ASPECT_W_OVER_H] portrait shape. Volatile = thread-safe writes from
+     * UI thread, reads from GL render thread without locks. Same field reads drive both
+     * preview and encoder draws so a mid-record drag lands seamlessly in the MP4.
+     */
+    @Volatile
+    var pipNormCenterX: Float = 1f - PIP_DEFAULT_MARGIN - PIP_DEFAULT_NORM_W / 2f
+
+    @Volatile
+    var pipNormCenterY: Float =
+        1f - PIP_DEFAULT_MARGIN - PIP_DEFAULT_NORM_W / 2f  // refined in drawToSurface using viewport aspect
+
+    @Volatile
+    var pipNormW: Float = PIP_DEFAULT_NORM_W
+
+    /**
      * Display rotation in degrees (0/90/180/270). Camera sensor is landscape natively;
      * when device is portrait we rotate the preview UV coords by this angle so the user
      * sees an upright frame. Encoder is unaffected — it stays sensor-native landscape and
@@ -84,6 +109,7 @@ class DualCameraRenderer {
     private var uMvpMatrixLoc = 0
     private var uTexMatrixLoc = 0
     private var uTextureLoc = 0
+    private var uMaskCircleLoc = 0
 
     private val vertexBuffer: FloatBuffer = ByteBuffer
         .allocateDirect(FULL_QUAD_COORDS.size * 4)
@@ -229,6 +255,7 @@ class DualCameraRenderer {
                     backBufferHeight = height
                     backSurfaceTexture?.setDefaultBufferSize(width, height)
                 }
+
                 CameraFacing.FRONT -> {
                     frontBufferWidth = width
                     frontBufferHeight = height
@@ -335,7 +362,16 @@ class DualCameraRenderer {
         val configs = arrayOfNulls<EGLConfig>(1)
         val numConfigs = IntArray(1)
         check(
-            EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, configs.size, numConfigs, 0)
+            EGL14.eglChooseConfig(
+                eglDisplay,
+                configAttribs,
+                0,
+                configs,
+                0,
+                configs.size,
+                numConfigs,
+                0
+            )
         ) { "eglChooseConfig failed" }
         eglConfig = configs[0]
 
@@ -379,6 +415,7 @@ class DualCameraRenderer {
         uMvpMatrixLoc = GLES20.glGetUniformLocation(program, "uMvpMatrix")
         uTexMatrixLoc = GLES20.glGetUniformLocation(program, "uTexMatrix")
         uTextureLoc = GLES20.glGetUniformLocation(program, "sTexture")
+        uMaskCircleLoc = GLES20.glGetUniformLocation(program, "uMaskCircle")
     }
 
     private fun setupTextures() {
@@ -398,10 +435,26 @@ class DualCameraRenderer {
 
     private fun configureOesTexture(texId: Int) {
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, texId)
-        GLES20.glTexParameterf(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR.toFloat())
-        GLES20.glTexParameterf(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR.toFloat())
-        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameterf(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_MIN_FILTER,
+            GLES20.GL_LINEAR.toFloat()
+        )
+        GLES20.glTexParameterf(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_MAG_FILTER,
+            GLES20.GL_LINEAR.toFloat()
+        )
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_WRAP_S,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_WRAP_T,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
     }
 
     private fun compileShader(type: Int, src: String): Int {
@@ -470,6 +523,15 @@ class DualCameraRenderer {
         }
     }
 
+    private data class Layer(
+        val texId: Int,
+        val st: SurfaceTexture,
+        val isFront: Boolean,
+        val bufW: Int,
+        val bufH: Int,
+        val sensorRot: Int,
+    )
+
     private fun drawToSurface(
         target: EGLSurface,
         width: Int,
@@ -492,25 +554,90 @@ class DualCameraRenderer {
         val backST = backSurfaceTexture!!
         val frontST = frontSurfaceTexture!!
 
-        data class Layer(
-            val texId: Int,
-            val st: SurfaceTexture,
-            val isFront: Boolean,
-            val bufW: Int,
-            val bufH: Int,
-            val sensorRot: Int,
+        val backLayer = Layer(
+            backTexId,
+            backST,
+            false,
+            backBufferWidth,
+            backBufferHeight,
+            backSensorRotationDegrees
         )
-        val backLayer = Layer(backTexId, backST, false, backBufferWidth, backBufferHeight, backSensorRotationDegrees)
-        val frontLayer = Layer(frontTexId, frontST, true, frontBufferWidth, frontBufferHeight, frontSensorRotationDegrees)
+        val frontLayer = Layer(
+            frontTexId,
+            frontST,
+            true,
+            frontBufferWidth,
+            frontBufferHeight,
+            frontSensorRotationDegrees
+        )
         val primary = if (backPrim) backLayer else frontLayer
         val secondary = if (backPrim) frontLayer else backLayer
 
+        when (layout) {
+            DualLayout.PIP_RECT -> drawPipLayout(
+                primary,
+                secondary,
+                width,
+                height,
+                displayRotationDeg,
+                circle = false
+            )
+
+            DualLayout.PIP_CIRCLE -> drawPipLayout(
+                primary,
+                secondary,
+                width,
+                height,
+                displayRotationDeg,
+                circle = true
+            )
+
+            DualLayout.SPLIT_VERTICAL -> drawSplit(
+                primary,
+                secondary,
+                width,
+                height,
+                displayRotationDeg,
+                vertical = true
+            )
+
+            DualLayout.SPLIT_HORIZONTAL -> drawSplit(
+                primary,
+                secondary,
+                width,
+                height,
+                displayRotationDeg,
+                vertical = false
+            )
+
+            DualLayout.REACTION_STRIP -> drawReactionStrip(
+                primary,
+                secondary,
+                width,
+                height,
+                displayRotationDeg
+            )
+        }
+
+        if (!isPreview) {
+            EGLExt.eglPresentationTimeANDROID(eglDisplay, target, presentationTimeNs)
+        }
+        EGL14.eglSwapBuffers(eglDisplay, target)
+    }
+
+    /** Primary fills viewport; secondary placed in a draggable rect (optionally circle-masked). */
+    private fun drawPipLayout(
+        primary: Layer,
+        secondary: Layer,
+        width: Int,
+        height: Int,
+        displayRotationDeg: Int,
+        circle: Boolean,
+    ) {
         val canvasAspect = width.toFloat() / height.toFloat()
 
         // ---- Primary: fills the entire viewport ----
-        val fillMvp = buildPlacementMvp(
-            scaleX = 1f, scaleY = 1f, offsetX = 0f, offsetY = 0f
-        )
+        val fillMvp = buildPlacementMvp(1f, 1f, 0f, 0f)
         primary.st.getTransformMatrix(texMatrix)
         val primaryTex = buildTexMatrix(
             stMatrix = texMatrix,
@@ -521,45 +648,136 @@ class DualCameraRenderer {
             displayRotationDeg = displayRotationDeg,
             mirrorX = primary.isFront,
         )
+        GLES20.glUniform1f(uMaskCircleLoc, 0f)
         drawQuad(primary.texId, fillMvp, primaryTex)
 
-        // ---- PiP: bottom-right, sized to roughly match the legacy CameraX
-        // CompositionSettings PiP. Rect occupies ~35% of canvas width, height set so the rect
-        // pixel aspect = 9:16 (portrait — matches the camera buffer's display-upright aspect),
-        // so the secondary frame fills with no UV crop. ----
-        val pipNormW = 0.35f
-        val pipAspectFixed = 9f / 16f
-        val pipMargin = 0.03f
-        // pipNormH chosen so rect pixel aspect == pipAspectFixed:
-        //   (canvasW * pipNormW) / (canvasH * pipNormH) = pipAspectFixed
-        val canvasAspectF = width.toFloat() / height.toFloat()
-        val pipNormH = (canvasAspectF * pipNormW) / pipAspectFixed
-        // Bottom-right anchor with margin. Clip-space Y is +1 at TOP, -1 at BOTTOM.
-        val pipCenterClipX = 2f * (1f - pipMargin - pipNormW / 2f) - 1f
-        val pipCenterClipY = 2f * (pipMargin + pipNormH / 2f) - 1f
-        val pipMvp = buildPlacementMvp(
-            scaleX = pipNormW,
-            scaleY = pipNormH,
-            offsetX = pipCenterClipX,
-            offsetY = pipCenterClipY,
-        )
-        val pipAspect = pipAspectFixed
+        // ---- PiP: position + width driven by @Volatile fields so UI drag/pinch lands here
+        // every frame. Height derived to lock rect aspect at PIP_ASPECT_W_OVER_H (portrait —
+        // matches the camera buffer's display-upright aspect, so secondary frame fills with
+        // no UV crop). Coords incoming as TOP-LEFT origin normalized [0,1]; clip-space Y flip
+        // applied below. Position is CLAMPED here (not only in UI) so any caller — even a
+        // stale state read — can't push PiP off-canvas. ----
+        val pipNormWLocal = pipNormW.coerceIn(PIP_MIN_NORM_W, PIP_MAX_NORM_W)
+        // pipNormH chosen so rect pixel aspect == PIP_ASPECT_W_OVER_H.
+        // Circle variant uses square pixel aspect (1:1) so the disc isn't an ellipse.
+        val pipPixelAspect = if (circle) 1f else PIP_ASPECT_W_OVER_H
+        val pipNormH = (canvasAspect * pipNormWLocal) / pipPixelAspect
+        val halfW = pipNormWLocal / 2f
+        val halfH = pipNormH / 2f
+        val cxClamped = pipNormCenterX.coerceIn(halfW, 1f - halfW)
+        val cyClamped = pipNormCenterY.coerceIn(halfH, 1f - halfH)
+        val pipCenterClipX = 2f * cxClamped - 1f
+        val pipCenterClipY = 2f * (1f - cyClamped) - 1f
+        val pipMvp = buildPlacementMvp(pipNormWLocal, pipNormH, pipCenterClipX, pipCenterClipY)
         secondary.st.getTransformMatrix(texMatrix)
         val secondaryTex = buildTexMatrix(
             stMatrix = texMatrix,
-            placementAspect = pipAspect,
+            placementAspect = pipPixelAspect,
             bufferW = secondary.bufW,
             bufferH = secondary.bufH,
             sensorRotationDeg = secondary.sensorRot,
             displayRotationDeg = displayRotationDeg,
             mirrorX = secondary.isFront,
         )
+        // Circle mask: fragment shader discards fragments outside radius 0.5 in local UV.
+        GLES20.glUniform1f(uMaskCircleLoc, if (circle) 1f else 0f)
         drawQuad(secondary.texId, pipMvp, secondaryTex)
+        GLES20.glUniform1f(uMaskCircleLoc, 0f)
+    }
 
-        if (!isPreview) {
-            EGLExt.eglPresentationTimeANDROID(eglDisplay, target, presentationTimeNs)
+    /** 50:50 split. [vertical] true = left/right columns; false = top/bottom rows. */
+    private fun drawSplit(
+        primary: Layer,
+        secondary: Layer,
+        width: Int,
+        height: Int,
+        displayRotationDeg: Int,
+        vertical: Boolean,
+    ) {
+        // Each half occupies half the canvas. Placement aspect = half rect's pixel aspect.
+        val halfAspect = if (vertical) {
+            (width / 2f) / height.toFloat()
+        } else {
+            width.toFloat() / (height / 2f)
         }
-        EGL14.eglSwapBuffers(eglDisplay, target)
+        val (primaryMvp, secondaryMvp) = if (vertical) {
+            // Left half: scale x by 0.5, translate to -0.5 in clip space.
+            buildPlacementMvp(0.5f, 1f, -0.5f, 0f) to
+                    buildPlacementMvp(0.5f, 1f, 0.5f, 0f)
+        } else {
+            // Top half: clip Y is bottom-up so top = positive offset.
+            buildPlacementMvp(1f, 0.5f, 0f, 0.5f) to
+                    buildPlacementMvp(1f, 0.5f, 0f, -0.5f)
+        }
+
+        primary.st.getTransformMatrix(texMatrix)
+        val primaryTex = buildTexMatrix(
+            stMatrix = texMatrix,
+            placementAspect = halfAspect,
+            bufferW = primary.bufW,
+            bufferH = primary.bufH,
+            sensorRotationDeg = primary.sensorRot,
+            displayRotationDeg = displayRotationDeg,
+            mirrorX = primary.isFront,
+        )
+        secondary.st.getTransformMatrix(texMatrix)
+        val secondaryTex = buildTexMatrix(
+            stMatrix = texMatrix,
+            placementAspect = halfAspect,
+            bufferW = secondary.bufW,
+            bufferH = secondary.bufH,
+            sensorRotationDeg = secondary.sensorRot,
+            displayRotationDeg = displayRotationDeg,
+            mirrorX = secondary.isFront,
+        )
+        GLES20.glUniform1f(uMaskCircleLoc, 0f)
+        drawQuad(primary.texId, primaryMvp, primaryTex)
+        drawQuad(secondary.texId, secondaryMvp, secondaryTex)
+    }
+
+    /** Reaction strip: primary fills canvas, secondary as a landscape band on top edge. */
+    private fun drawReactionStrip(
+        primary: Layer,
+        secondary: Layer,
+        width: Int,
+        height: Int,
+        displayRotationDeg: Int,
+    ) {
+        val canvasAspect = width.toFloat() / height.toFloat()
+
+        // Primary fill
+        primary.st.getTransformMatrix(texMatrix)
+        val primaryTex = buildTexMatrix(
+            stMatrix = texMatrix,
+            placementAspect = canvasAspect,
+            bufferW = primary.bufW,
+            bufferH = primary.bufH,
+            sensorRotationDeg = primary.sensorRot,
+            displayRotationDeg = displayRotationDeg,
+            mirrorX = primary.isFront,
+        )
+        GLES20.glUniform1f(uMaskCircleLoc, 0f)
+        drawQuad(primary.texId, buildPlacementMvp(1f, 1f, 0f, 0f), primaryTex)
+
+        // Strip: full canvas width, REACTION_STRIP_NORM_H fraction of canvas height pinned top.
+        val stripNormH = REACTION_STRIP_NORM_H
+        // MVP scale Y by stripNormH (clip-space half-height = stripNormH * 1.0).
+        // Center Y in clip space: top edge at +1, center of strip at +1 - stripNormH.
+        val stripCenterClipY = 1f - stripNormH
+        val stripMvp = buildPlacementMvp(1f, stripNormH, 0f, stripCenterClipY)
+        val stripPixelAspect = width.toFloat() / (height * stripNormH)
+
+        secondary.st.getTransformMatrix(texMatrix)
+        val secondaryTex = buildTexMatrix(
+            stMatrix = texMatrix,
+            placementAspect = stripPixelAspect,
+            bufferW = secondary.bufW,
+            bufferH = secondary.bufH,
+            sensorRotationDeg = secondary.sensorRot,
+            displayRotationDeg = displayRotationDeg,
+            mirrorX = secondary.isFront,
+        )
+        drawQuad(secondary.texId, stripMvp, secondaryTex)
     }
 
     /**
@@ -663,6 +881,18 @@ class DualCameraRenderer {
 
 enum class CameraFacing { BACK, FRONT }
 
+/** PiP defaults / bounds. Width values are FRACTIONS of canvas width. */
+const val PIP_MIN_NORM_W: Float = 0.20f
+const val PIP_MAX_NORM_W: Float = 0.55f
+const val PIP_DEFAULT_NORM_W: Float = 0.35f
+const val PIP_DEFAULT_MARGIN: Float = 0.03f
+
+/** PiP rect's aspect (W/H). 9:16 portrait matches camera buffer display-upright aspect. */
+const val PIP_ASPECT_W_OVER_H: Float = 9f / 16f
+
+/** Reaction-strip layout: secondary occupies this fraction of canvas height pinned to top. */
+const val REACTION_STRIP_NORM_H: Float = 0.28f
+
 // Fullscreen quad in clip space (TRIANGLE_STRIP order).
 private val FULL_QUAD_COORDS = floatArrayOf(
     -1f, -1f,
@@ -685,9 +915,12 @@ uniform mat4 uTexMatrix;
 attribute vec4 aPosition;
 attribute vec4 aTexCoord;
 varying vec2 vTexCoord;
+varying vec2 vLocalCoord;
 void main() {
     gl_Position = uMvpMatrix * aPosition;
     vTexCoord = (uTexMatrix * aTexCoord).xy;
+    // Local quad UV in [0,1] (aTexCoord matches FULL_QUAD vertex order).
+    vLocalCoord = aTexCoord.xy;
 }
 """
 
@@ -695,8 +928,14 @@ private const val FRAGMENT_SHADER_SRC = """
 #extension GL_OES_EGL_image_external : require
 precision mediump float;
 uniform samplerExternalOES sTexture;
+uniform float uMaskCircle;   // 1.0 = discard fragments outside center disc; 0.0 = no mask
 varying vec2 vTexCoord;
+varying vec2 vLocalCoord;
 void main() {
+    if (uMaskCircle > 0.5) {
+        vec2 d = vLocalCoord - vec2(0.5, 0.5);
+        if (dot(d, d) > 0.25) discard;   // radius 0.5 in local UV
+    }
     gl_FragColor = texture2D(sTexture, vTexCoord);
 }
 """

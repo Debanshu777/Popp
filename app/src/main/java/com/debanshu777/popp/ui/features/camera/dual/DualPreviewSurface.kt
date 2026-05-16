@@ -4,14 +4,10 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 
 /**
@@ -19,9 +15,9 @@ import androidx.compose.ui.viewinterop.AndroidView
  * Surface is created/changed/destroyed so the [DualCameraSession] can wire it to its EGL
  * context.
  *
- * Fills the same area as the single-cam `CameraXViewfinder` — no aspect lock. The renderer
- * center-crops the camera buffer to match this viewport's aspect, and the encoder is sized
- * to the SAME viewport pixel aspect at record-start, so what you see is what gets saved.
+ * The composable itself does NOT clip / pad — the caller's [modifier] controls layout so an
+ * overlay (PiP drag/pinch hit box) can be stacked inside the SAME bounds without geometric
+ * drift between renderer canvas dims and overlay hit dims.
  */
 @Composable
 fun DualPreviewSurface(
@@ -48,10 +44,7 @@ fun DualPreviewSurface(
     }
 
     AndroidView(
-        modifier = modifier
-            .fillMaxSize()
-            .padding(bottom = 48.dp)
-            .clip(RoundedCornerShape(20.dp)),
+        modifier = modifier.fillMaxSize(),
         factory = { ctx ->
             SurfaceView(ctx).apply {
                 holder.addCallback(callback)

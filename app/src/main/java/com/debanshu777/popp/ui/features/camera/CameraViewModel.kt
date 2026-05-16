@@ -20,6 +20,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.debanshu777.popp.data.camera.CameraSessionRepository
 import com.debanshu777.popp.data.camera.DualPreviewTarget
+import com.debanshu777.popp.ui.features.camera.dual.DualLayout
 import com.debanshu777.popp.ui.features.camera.usecase.CapturePhotoUseCase
 import com.debanshu777.popp.ui.features.camera.usecase.CycleZoomUseCase
 import com.debanshu777.popp.ui.features.camera.usecase.SetDisplayRotationUseCase
@@ -127,6 +128,39 @@ class CameraViewModel @Inject constructor(
         setDisplayRotationUseCase(degrees)
     }
 
+    /**
+     * Live PiP placement update from drag/pinch — forwards to renderer ONLY, no UiState write.
+     * Renderer's @Volatile fields drive both preview AND encoder draws each frame, so this is
+     * sufficient for the GL composite (and the active recording) to follow the gesture without
+     * triggering a Compose recomposition every pointer event. Composition tax on every frame
+     * is what made dragging choppy.
+     */
+    fun setPipPlacementLive(normCenterX: Float, normCenterY: Float, normW: Float) {
+        sessionRepository.state.value.dualSession?.setPipPlacement(
+            normCenterX, normCenterY, normW
+        )
+    }
+
+    /**
+     * Commit final PiP placement (called on gesture release / snap). Writes UiState so the
+     * overlay's hit box reflects the snapped position on next recompose, and forwards to the
+     * renderer one last time as a defensive sync (the live calls already pushed the same
+     * values, but the snap may have moved them slightly).
+     */
+    fun commitPipPlacement(normCenterX: Float, normCenterY: Float, normW: Float) {
+        val clampedW = normW.coerceIn(CameraUiState.PIP_MIN_NORM_W, CameraUiState.PIP_MAX_NORM_W)
+        _uiState.update {
+            it.copy(
+                pipNormCenterX = normCenterX,
+                pipNormCenterY = normCenterY,
+                pipNormW = clampedW,
+            )
+        }
+        sessionRepository.state.value.dualSession?.setPipPlacement(
+            normCenterX, normCenterY, clampedW
+        )
+    }
+
     // ---------------- Lifecycle ----------------
 
     fun startCamera(lifecycleOwner: LifecycleOwner) {
@@ -143,6 +177,9 @@ class CameraViewModel @Inject constructor(
                 isConcurrentSupported = state.isConcurrentCameraSupported,
                 onDualPrimaryReady = { session ->
                     session.primaryCameraInfo?.let(::attachCameraInfoObservers)
+                    // Seed renderer with current UiState layout so reopening dual after a
+                    // process restart / camera rebind respects the user's last selection.
+                    session.setLayout(_uiState.value.dualLayout)
                 },
             )
             when (result) {
@@ -229,6 +266,23 @@ class CameraViewModel @Inject constructor(
             return
         }
         _uiState.update { it.copy(useDualCamera = !it.useDualCamera) }
+    }
+
+    /**
+     * Cycle to the next dual composite layout. Blocked while a recording is active because the
+     * encoder canvas is dim-locked at record-start — changing geometry mid-stream would distort
+     * the MP4 differently from preview. Writes UiState AND forwards to the live renderer (one
+     * @Volatile field read on next draw).
+     */
+    fun cycleDualLayout() {
+        if (!_uiState.value.useDualCamera) return
+        if (_uiState.value.isRecording || sessionRepository.state.value.dualEncoder != null) {
+            _snackbarMessage.trySend("Stop recording to change layout")
+            return
+        }
+        val next = _uiState.value.dualLayout.next()
+        _uiState.update { it.copy(dualLayout = next) }
+        sessionRepository.state.value.dualSession?.setLayout(next)
     }
 
     fun capturePhoto() {
