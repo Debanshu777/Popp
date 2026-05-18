@@ -1,5 +1,12 @@
 # Concurrent (Dual) Camera
 
+> **Historical note.** This doc describes Popp's original dual-camera path using CameraX
+> `ConcurrentCamera` + `CompositionSettings`. The current code uses a custom GLES + MediaCodec
+> pipeline instead (see [doc 06](./06-live-dual-swap.md)) so primary/PiP can flip
+> mid-recording without splitting the MP4. This doc is kept because it explains the OS-level
+> constraints (immutable composition, encoder bound to use case) that motivated the GL
+> rewrite — required reading before doc 06.
+
 ## The problem
 
 Modern phones can run the front and back camera at the same time, but the Android API for it is awkward enough that most apps either fake it (front camera as a separate `SurfaceView` overlay) or skip it. Faking it has a sneaky failure mode: if you bind two `Preview` use cases — one per camera — each `Preview` only gets frames from its own camera, and any composition you try to do in Compose has to fight the lifecycle, the surface sync, and the encoder later.

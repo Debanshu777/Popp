@@ -1,11 +1,16 @@
 package com.debanshu777.popp.ui.features.camera
 
 import android.annotation.SuppressLint
+import android.view.Surface
 import androidx.annotation.OptIn
 import androidx.camera.compose.CameraXViewfinder
 import androidx.camera.core.ExperimentalZeroShutterLag
-import androidx.camera.video.Recording
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -13,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cameraswitch
@@ -56,11 +62,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.debanshu777.popp.ui.features.camera.dual.DualLayout
+import com.debanshu777.popp.ui.features.camera.dual.DualPreviewSurface
+import com.debanshu777.popp.ui.features.camera.dual.PipDragOverlay
 
 @OptIn(ExperimentalZeroShutterLag::class)
 @SuppressLint("MissingPermission")
@@ -83,14 +94,29 @@ fun CameraScreen(
         }
     }
 
-    // Re-bind only when bindings actually change (lens facing, dual flag, dual primary swap).
-    // Photo/Video toggle does NOT rebind — bindSingle binds both ImageCapture + VideoCapture,
-    // so the same surface serves both. Switching modes is pure UI state.
-    LifecycleStartEffect(uiState.useFront, uiState.useDualCamera, uiState.dualBackPrimary) {
+    // Re-bind only when lens facing / dual flag actually change. GL primary/PiP swap
+    // (dualBackPrimary) does NOT rebind — handled by a renderer @Volatile flag.
+    LifecycleStartEffect(uiState.useFront, uiState.useDualCamera) {
         viewModel.startCamera(lifecycleOwner)
         onStopOrDispose {
             viewModel.stopCamera()
         }
+    }
+
+    // Re-read display rotation whenever configuration changes; LocalView.display is the
+    // canonical source — ViewModel only caches/forwards.
+    val configuration = LocalConfiguration.current
+    val view = LocalView.current
+    LaunchedEffect(configuration.orientation) {
+        @Suppress("DEPRECATION") // view.display.rotation works on all supported APIs
+        val degrees = when (view.display?.rotation) {
+            Surface.ROTATION_0 -> 0
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        viewModel.setDisplayRotation(degrees)
     }
 
     Scaffold(
@@ -101,7 +127,7 @@ fun CameraScreen(
                 selectedMode = uiState.selectedMode,
                 isDualSupported = uiState.isConcurrentCameraSupported,
                 useDualCamera = uiState.useDualCamera,
-                activeRecording = activeRecording,
+                isRecording = activeRecording != null || uiState.isRecording,
                 onModeSelected = viewModel::setMode,
                 toggleCamera = viewModel::toggleCamera,
                 capturePhoto = viewModel::capturePhoto,
@@ -115,17 +141,43 @@ fun CameraScreen(
             )
         }
     ) { _ ->
-        // In Dual mode CameraX composites both cameras into this single Preview surface
-        // (driven by per-config CompositionSettings). No separate front PiP composable —
-        // the PiP region is rendered by CameraX into the same texture.
-        surfaceRequest?.let { request ->
-            CameraXViewfinder(
-                surfaceRequest = request,
+        if (uiState.useDualCamera) {
+            // Tap on empty area cycles composite layout; PiP-layout taps that land on the
+            // secondary feed are consumed by the overlay (which sits on top).
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(bottom = 48.dp)
                     .clip(RoundedCornerShape(20.dp))
-            )
+                    .pointerInput(Unit) {
+                        detectTapGestures(onTap = { viewModel.cycleDualLayout() })
+                    }
+            ) {
+                DualPreviewSurface(
+                    onSurfaceReady = viewModel::onDualPreviewSurfaceReady,
+                    onSurfaceChanged = viewModel::onDualPreviewSurfaceChanged,
+                    onSurfaceDestroyed = viewModel::onDualPreviewSurfaceDestroyed
+                )
+                if (uiState.dualLayout.supportsPipGesture) {
+                    PipDragOverlay(
+                        pipNormCenterX = uiState.pipNormCenterX,
+                        pipNormCenterY = uiState.pipNormCenterY,
+                        pipNormW = uiState.pipNormW,
+                        onPlacementLive = viewModel::setPipPlacementLive,
+                        onPlacementCommit = viewModel::commitPipPlacement,
+                    )
+                }
+            }
+        } else {
+            surfaceRequest?.let { request ->
+                CameraXViewfinder(
+                    surfaceRequest = request,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(bottom = 48.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                )
+            }
         }
     }
 }
@@ -157,7 +209,7 @@ private fun ModeSelectorRow(
     selectedMode: CameraMode,
     isDualSupported: Boolean,
     useDualCamera: Boolean,
-    activeRecording: Recording?,
+    isRecording: Boolean,
     onModeSelected: (CameraMode) -> Unit,
     toggleCamera: () -> Unit,
     capturePhoto: () -> Unit,
@@ -189,7 +241,7 @@ private fun ModeSelectorRow(
                     Icon(
                         when {
                             selectedMode == CameraMode.Photo -> Icons.Default.PhotoCamera
-                            activeRecording != null -> Icons.Default.Stop
+                            isRecording -> Icons.Default.Stop
                             else -> Icons.Outlined.Circle
                         }, contentDescription = null
                     )

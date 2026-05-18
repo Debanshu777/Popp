@@ -8,9 +8,10 @@ Each doc is self-contained, hybrid-style: a short narrative explaining the "why"
 
 1. [Camera preview pipeline](./01-camera-preview.md) — how a Compose UI gets a live camera feed.
 2. [Photo & video capture](./02-photo-and-video-capture.md) — single-camera capture and writing to scoped storage.
-3. [Concurrent (dual) camera](./03-concurrent-camera.md) — front + back at the same time, behind one preview surface.
+3. [Concurrent (dual) camera](./03-concurrent-camera.md) — front + back at the same time, behind one preview surface (legacy `ConcurrentCamera` path).
 4. [Recording the dual feed](./04-concurrent-video-recording.md) — saving the picture-in-picture preview as a single MP4.
 5. [Permission handling](./05-permissions.md) — Accompanist + sealed-enum queue gating the entire app.
+6. [Live dual-camera swap](./06-live-dual-swap.md) — replacing `ConcurrentCamera` with a GLES + MediaCodec pipeline so primary/PiP can flip mid-recording with no file split.
 
 ## Stack snapshot
 

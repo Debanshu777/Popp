@@ -1,5 +1,12 @@
 # Recording the Dual Camera Feed
 
+> **Historical note.** This doc describes the recording path tied to the original
+> `ConcurrentCamera` binding (see [doc 03](./03-concurrent-camera.md)). The current code
+> records via a custom MediaCodec pipeline (see [doc 06](./06-live-dual-swap.md)) so
+> mid-recording primary/PiP swaps land in the saved MP4. The "trade-offs" section near the
+> bottom — especially the "Composition is fixed at bind time" bullet — is exactly what
+> motivated the GL rewrite.
+
 ## The problem
 
 Two cameras going at once is one thing on screen. Saving the result is the part that usually goes off the rails. The "obvious" approaches all suck:
