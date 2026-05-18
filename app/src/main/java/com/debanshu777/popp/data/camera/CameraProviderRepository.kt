@@ -7,15 +7,7 @@ import androidx.camera.core.UseCase
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.lifecycle.LifecycleOwner
 
-/**
- * Thin wrapper around CameraX's `ProcessCameraProvider` singleton so use cases / tests can
- * depend on an interface instead of the static `awaitInstance(...)` call. All methods are
- * pass-throughs to the underlying provider; the provider is fetched lazily on first use and
- * cached for the process lifetime.
- *
- * Implementations hold an `@ApplicationContext` internally so callers don't have to thread
- * it through.
- */
+/** Interface seam over `ProcessCameraProvider` so use cases / tests bypass the static `awaitInstance` call. */
 interface CameraProviderRepository {
 
     suspend fun awaitProvider(): ProcessCameraProvider

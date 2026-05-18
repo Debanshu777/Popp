@@ -51,13 +51,9 @@ private const val TAG = "CameraViewModel"
 private val PRESET_ZOOM_LEVELS = listOf(0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 5.0f)
 
 /**
- * UI orchestration only. All hardware/session work lives in use cases (`usecase/`) and the
- * `CameraSessionRepository`. This VM:
- *  - Holds [uiState] (CameraUiState) — the only StateFlow Compose binds to.
- *  - Mirrors session repo hot fields (surfaceRequest, activeRecording) for UI.
- *  - Snackbar channel.
- *  - Attaches torch/zoom LiveData observers when the camera handle changes (LiveData is
- *    main-thread-only, so this stays in the VM).
+ * UI orchestration only. Hardware/session work lives in use cases (`usecase/`) and
+ * [CameraSessionRepository]. The VM holds [uiState], mirrors hot session-repo fields for
+ * Compose, and attaches torch/zoom LiveData observers (LiveData is main-thread-only).
  */
 @OptIn(ExperimentalZeroShutterLag::class)
 @HiltViewModel
@@ -84,12 +80,10 @@ class CameraViewModel @Inject constructor(
     )
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
 
-    /** Mirror of session repo's SurfaceRequest — Compose `CameraXViewfinder` binds to this. */
     val surfaceRequest: StateFlow<SurfaceRequest?> = sessionRepository.state
         .map { it.surfaceRequest }
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
-    /** Mirror of session repo's active single-cam Recording for the UI's red-dot indicator. */
     val activeRecording: StateFlow<Recording?> = sessionRepository.state
         .map { it.activeRecording }
         .stateIn(viewModelScope, SharingStarted.Eagerly, null)
@@ -107,12 +101,10 @@ class CameraViewModel @Inject constructor(
 
     private var cameraJob: Job? = null
 
-    // ---------------- Compose-driven inputs ----------------
-
     fun onDualPreviewSurfaceReady(surface: Surface, width: Int, height: Int) {
         sessionRepository.setDualPreviewTarget(DualPreviewTarget(surface, width, height))
-        // After initial bind, the renderer may need to re-create its eglSurface against a
-        // new Surface identity. Forward unconditionally; the renderer no-ops on identity-equal.
+        // SurfaceHolder may hand us a new Surface identity on rotation/visibility — forward
+        // unconditionally; the renderer no-ops on identity-equal.
         sessionRepository.state.value.dualSession?.onPreviewSurface(surface, width, height)
     }
 
@@ -129,11 +121,9 @@ class CameraViewModel @Inject constructor(
     }
 
     /**
-     * Live PiP placement update from drag/pinch — forwards to renderer ONLY, no UiState write.
-     * Renderer's @Volatile fields drive both preview AND encoder draws each frame, so this is
-     * sufficient for the GL composite (and the active recording) to follow the gesture without
-     * triggering a Compose recomposition every pointer event. Composition tax on every frame
-     * is what made dragging choppy.
+     * Live PiP placement update from drag/pinch — forwards to renderer @Volatile fields only,
+     * no UiState write. The renderer fields drive both preview AND encoder draws each frame,
+     * so this avoids a Compose recomposition on every pointer event (which was choppy).
      */
     fun setPipPlacementLive(normCenterX: Float, normCenterY: Float, normW: Float) {
         sessionRepository.state.value.dualSession?.setPipPlacement(
@@ -142,10 +132,9 @@ class CameraViewModel @Inject constructor(
     }
 
     /**
-     * Commit final PiP placement (called on gesture release / snap). Writes UiState so the
-     * overlay's hit box reflects the snapped position on next recompose, and forwards to the
-     * renderer one last time as a defensive sync (the live calls already pushed the same
-     * values, but the snap may have moved them slightly).
+     * Commit final PiP placement on gesture release / snap. Writes UiState so the overlay's
+     * hit box reflects the snapped position on next recompose, then re-syncs the renderer
+     * (the snap may have moved the values since the last live call).
      */
     fun commitPipPlacement(normCenterX: Float, normCenterY: Float, normW: Float) {
         val clampedW = normW.coerceIn(CameraUiState.PIP_MIN_NORM_W, CameraUiState.PIP_MAX_NORM_W)
@@ -160,8 +149,6 @@ class CameraViewModel @Inject constructor(
             normCenterX, normCenterY, clampedW
         )
     }
-
-    // ---------------- Lifecycle ----------------
 
     fun startCamera(lifecycleOwner: LifecycleOwner) {
         val previous = cameraJob
@@ -184,7 +171,7 @@ class CameraViewModel @Inject constructor(
             )
             when (result) {
                 is StartCameraUseCase.Result.Single -> attachObserversFromRepo()
-                is StartCameraUseCase.Result.Dual -> Unit // attachObservers fires via onPrimaryReady
+                is StartCameraUseCase.Result.Dual -> Unit // observers attach via onPrimaryReady
                 is StartCameraUseCase.Result.DualUnsupported -> {
                     _snackbarMessage.trySend("Dual camera not supported on this device")
                     attachObserversFromRepo()
@@ -212,8 +199,6 @@ class CameraViewModel @Inject constructor(
             )
         }
     }
-
-    // ---------------- User actions ----------------
 
     fun toggleCamera() {
         when (val r = toggleCameraFacingUseCase(_uiState.value.useDualCamera, _uiState.value.dualBackPrimary)) {
@@ -259,8 +244,8 @@ class CameraViewModel @Inject constructor(
             _snackbarMessage.trySend("Dual camera not supported on this device")
             return
         }
-        // Dual encoder uses MediaMuxer(FileDescriptor, int) + IS_PENDING — both API 26+
-        // surfaces. minSdk is 24, so block the toggle on pre-O to avoid a downstream crash.
+        // DualVideoEncoder uses MediaMuxer(FileDescriptor, int) + IS_PENDING — both API 26+.
+        // minSdk is 24, so block the toggle on pre-O to avoid a downstream crash.
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             _snackbarMessage.trySend("Dual recording requires Android 8.0+")
             return
@@ -269,10 +254,9 @@ class CameraViewModel @Inject constructor(
     }
 
     /**
-     * Cycle to the next dual composite layout. Blocked while a recording is active because the
-     * encoder canvas is dim-locked at record-start — changing geometry mid-stream would distort
-     * the MP4 differently from preview. Writes UiState AND forwards to the live renderer (one
-     * @Volatile field read on next draw).
+     * Cycle to the next dual composite layout. Blocked while recording — the encoder canvas
+     * is dim-locked at record-start so changing geometry mid-stream would distort the MP4
+     * differently from preview.
      */
     fun cycleDualLayout() {
         if (!_uiState.value.useDualCamera) return
@@ -333,8 +317,6 @@ class CameraViewModel @Inject constructor(
         }
     }
 
-    // ---------------- Observers ----------------
-
     private fun attachObserversFromRepo() {
         sessionRepository.state.value.camera?.cameraInfo?.let(::attachCameraInfoObservers)
     }
@@ -375,8 +357,8 @@ class CameraViewModel @Inject constructor(
 
     override fun onCleared() {
         super.onCleared()
-        // Stop dual encoder first so the muxer finalizes BEFORE the renderer (which owns the
-        // encoder eglSurface) is torn down. Otherwise the MP4 may be left without a moov atom.
+        // Stop dual encoder BEFORE the renderer (which owns the encoder eglSurface) is torn
+        // down, otherwise the MP4 may be left without a moov atom.
         stopDualRecordingIfActiveUseCase()
         stopCamera()
         sessionRepository.state.value.activeRecording?.let { recording ->

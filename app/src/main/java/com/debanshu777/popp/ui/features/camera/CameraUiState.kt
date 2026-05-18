@@ -2,22 +2,13 @@ package com.debanshu777.popp.ui.features.camera
 
 import com.debanshu777.popp.ui.features.camera.dual.DualLayout
 
-/**
- * Single source of truth for camera UI. Keeps CameraX hardware handles
- * (Camera, ImageCapture, VideoCapture, SurfaceRequest, Recording) out of UI state —
- * those live as private fields on the ViewModel.
- */
 data class CameraUiState(
     val useFront: Boolean = false,
     val selectedMode: CameraMode = CameraMode.Photo,
-    /** User-driven dual-camera toggle. Only meaningful when [selectedMode] == [CameraMode.Video]. */
     val useDualCamera: Boolean = false,
-    /** When dual is active: true = back fills frame + front in PiP; false = swapped. */
+    /** Dual mode: true = back fills frame + front in PiP; false = swapped. */
     val dualBackPrimary: Boolean = true,
-    /**
-     * Active composite layout in dual mode. Cycled via tap on the GL preview area; blocked
-     * while a recording is active (encoder canvas is dim-locked at record-start).
-     */
+    /** Active composite layout in dual mode. Cycled via tap; blocked while recording. */
     val dualLayout: DualLayout = DualLayout.PIP_RECT,
     val flashEnabled: Boolean = false,
     val currentZoom: Float = 1.0f,
@@ -28,11 +19,9 @@ data class CameraUiState(
     /** Device exposes [PackageManager.FEATURE_CAMERA_CONCURRENT] AND CameraX reports a usable concurrent pair. */
     val isConcurrentCameraSupported: Boolean = false,
     /**
-     * PiP placement in canvas-normalized coords [0,1]. (0,0)=top-left, (1,1)=bottom-right.
-     * Initial center values are approximate — [PipDragOverlay] re-seeds these to the canonical
-     * bottom-right anchor on first layout once it knows the real canvas aspect (the rect's
-     * height depends on canvas aspect, which isn't known here). UiState reflects truth from
-     * frame 1 onward.
+     * PiP placement in canvas-normalized coords [0,1]. (0,0)=top-left. Initial values are
+     * approximate — [PipDragOverlay] re-seeds to the canonical bottom-right anchor on first
+     * layout once it knows the canvas aspect.
      */
     val pipNormCenterX: Float = 1f - PIP_MARGIN - PIP_DEFAULT_NORM_W / 2f,
     val pipNormCenterY: Float = 1f - PIP_MARGIN - PIP_DEFAULT_NORM_W / 2f,

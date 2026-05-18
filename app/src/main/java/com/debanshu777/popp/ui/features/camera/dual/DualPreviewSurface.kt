@@ -11,13 +11,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 
 /**
- * SurfaceView wrapped for Compose. Calls back with the [SurfaceHolder] when the underlying
- * Surface is created/changed/destroyed so the [DualCameraSession] can wire it to its EGL
- * context.
+ * SurfaceView wrapped for Compose. Callbacks fire when the underlying Surface is created /
+ * changed / destroyed so [DualCameraSession] can wire it to its EGL context.
  *
- * The composable itself does NOT clip / pad — the caller's [modifier] controls layout so an
- * overlay (PiP drag/pinch hit box) can be stacked inside the SAME bounds without geometric
- * drift between renderer canvas dims and overlay hit dims.
+ * The composable does NOT clip / pad — the caller's [modifier] controls layout so an overlay
+ * (PiP drag/pinch hit box) can stack inside the SAME bounds without geometric drift between
+ * renderer canvas dims and overlay hit dims.
  */
 @Composable
 fun DualPreviewSurface(
@@ -31,8 +30,7 @@ fun DualPreviewSurface(
             override fun surfaceCreated(holder: SurfaceHolder) = Unit
 
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                // Combined ready+changed callback: holder.surface is valid here even on first
-                // call. Cleaner than tracking "ready" state across both methods.
+                // Combined ready+changed: holder.surface is valid here even on first call.
                 onSurfaceReady(holder.surface, width, height)
                 onSurfaceChanged(width, height)
             }
@@ -53,6 +51,6 @@ fun DualPreviewSurface(
     )
 
     DisposableEffect(callback) {
-        onDispose { /* SurfaceView is disposed by AndroidView; callback ref freed */ }
+        onDispose { }
     }
 }

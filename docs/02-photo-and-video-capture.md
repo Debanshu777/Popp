@@ -4,7 +4,7 @@
 
 On modern Android, apps shouldn't be writing files into arbitrary directories. Scoped storage means you go through `MediaStore` and let the system place the file. The trade-off: the file *also* shows up in the user's gallery app, mixed in with everything else they've ever shot. Popp wants its own in-app gallery to show **only** Popp captures, not random photos from elsewhere on the device.
 
-The trick is a filename convention. Every Popp file starts with a known prefix, and the gallery query filters by `DISPLAY_NAME LIKE 'PREFIX%'`. The capture path writes the prefix; the read path filters by it. Two prefixes are intentionally inconsistent — `POP_IMG_` for photos and `POPP_VID_` for videos — and both must be preserved exactly when changing capture code, or the gallery silently goes blank for the affected media type.
+The trick is a filename convention. Every Popp file starts with a known prefix, and the gallery query filters by `DISPLAY_NAME LIKE 'PREFIX%'`. The capture path writes the prefix; the read path filters by it. Prefixes are `POPP_IMG_` for photos and `POPP_VID_` for videos — both must be preserved exactly when changing capture code, or the gallery silently goes blank for the affected media type.
 
 ## Use-case binding (recap)
 
@@ -29,7 +29,7 @@ Popp writes to `MediaStore.Images.Media.EXTERNAL_CONTENT_URI` under `RELATIVE_PA
 ```kotlin
 // CapturePhotoUseCase
 val name = "${MediaConstants.IMAGE_PREFIX}${System.currentTimeMillis()}.jpg"
-//                       ^ "POP_IMG_"
+//                       ^ "POPP_IMG_"
 val orientation = sessionRepository.state.value.displayRotationDegrees
 
 val outputOptions = withContext(ioDispatcher) {
@@ -119,7 +119,7 @@ A consequence worth noting: anything written *without* the prefix (e.g. by a fut
 
 ```kotlin
 object MediaConstants {
-    const val IMAGE_PREFIX = "POP_IMG_"
+    const val IMAGE_PREFIX = "POPP_IMG_"
     const val VIDEO_PREFIX = "POPP_VID_"
 }
 ```
@@ -130,7 +130,7 @@ object MediaConstants {
 const val RELATIVE_PATH = "DCIM/Popp"
 ```
 
-Yes, the file-name prefixes are inconsistent. `POPP_VID_` was added later and predates a rename of `POP_IMG_`. Both are baked into already-saved files on real users' devices, so they stay.
+Both prefixes share the `POPP_` stem. An earlier version used `POP_IMG_` for photos; that was renamed to `POPP_IMG_`. The gallery selection matches the current prefix only — legacy `POP_IMG_` files from older builds will not appear. Preserve both exact spellings if you change capture code.
 
 ## Where Context lives (and doesn't)
 

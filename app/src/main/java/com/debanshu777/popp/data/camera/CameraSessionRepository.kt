@@ -11,13 +11,7 @@ import com.debanshu777.popp.ui.features.camera.dual.DualCameraSession
 import com.debanshu777.popp.ui.features.camera.dual.DualVideoEncoder
 import kotlinx.coroutines.flow.StateFlow
 
-/**
- * Holds live camera session state in a `StateFlow<CameraSessionState>`. Use cases mutate
- * through narrow setters; consumers observe the flow (or pull current value).
- *
- * Singleton scope — survives Compose recomposition / config change of the screen, but tied
- * to the application process.
- */
+/** Singleton-scoped live camera session state. Use cases mutate via setters; consumers observe [state]. */
 interface CameraSessionRepository {
 
     val state: StateFlow<CameraSessionState>
@@ -42,6 +36,5 @@ interface CameraSessionRepository {
 
     fun setDisplayRotationDegrees(degrees: Int)
 
-    /** Wipe all session handles. Called by StopCamera use case. */
     fun clearSession()
 }

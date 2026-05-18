@@ -14,13 +14,9 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
 /**
- * Capture a still photo through the currently-bound [ImageCapture] use case. Writes through
- * MediaStore (DCIM/Popp) with display orientation baked into EXIF. Returns:
- *   Success(uri) when the file is saved (uri may be null if MediaStore didn't echo one back),
- *   Failure(...) when the camera isn't ready or capture errors out.
- *
- * IO dispatcher for `OutputFileOptions` build (the MediaStore insert under the hood is the
- * blocking bit). The actual `takePicture` callback arrives on the executor we pass — main.
+ * Capture a still via the currently-bound [ImageCapture]. Writes through MediaStore
+ * (DCIM/Popp) with display orientation baked into EXIF. OutputFileOptions build (MediaStore
+ * insert under the hood) hops to [IoDispatcher]; CameraX callback returns on main executor.
  */
 class CapturePhotoUseCase @Inject constructor(
     private val sessionRepository: CameraSessionRepository,

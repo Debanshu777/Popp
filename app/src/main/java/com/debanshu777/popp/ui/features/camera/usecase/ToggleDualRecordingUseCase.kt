@@ -11,18 +11,12 @@ import kotlinx.coroutines.CoroutineDispatcher
 import javax.inject.Inject
 
 /**
- * Dual-camera (GL pipeline) record toggle. If a [DualVideoEncoder] is active → stop it.
- * Otherwise start a new one. The dual session itself must already be bound (set via
- * [StartCameraUseCase] → BindDualCamera path). Failure surfaces via [Result.Failed].
+ * Dual-camera (GL pipeline) record toggle. If a [DualVideoEncoder] is active → stop it;
+ * otherwise start a new one. Dual session must already be bound via [StartCameraUseCase].
  *
- * SDK gate: [DualVideoEncoder] uses `MediaMuxer(FileDescriptor, int)` and
- * `MediaStore.Video.Media.IS_PENDING` — both API 26+ / API 29+ surfaces. minSdk is 24, so a
- * runtime check is required (`@RequiresApi` only documents; lint alone does not stop
- * execution). Early-return with a snackbar on pre-O devices.
- *
- * No IO dispatcher hop here: [DualVideoEncoder.start] is non-suspending — it configures
- * codecs/muxer/AudioRecord synchronously and launches its own video + audio coroutines on
- * the injected [IoDispatcher]. MediaStore insert lives inside the encoder, also on IO.
+ * SDK gate: [DualVideoEncoder] uses `MediaMuxer(FileDescriptor, int)` + `IS_PENDING`, both
+ * API 26+ surfaces. minSdk is 24, so a runtime check is required (`@RequiresApi` only
+ * documents; it does not stop execution).
  */
 class ToggleDualRecordingUseCase @Inject constructor(
     private val sessionRepository: CameraSessionRepository,
@@ -62,8 +56,7 @@ class ToggleDualRecordingUseCase @Inject constructor(
                 orientationDegrees = 0,
                 ioDispatcher = ioDispatcher,
                 onFinished = { _ ->
-                    // Encoder ended on its own (e.g. error) — clear handle so the next tap
-                    // tries a fresh recording.
+                    // Encoder ended on its own (e.g. error) — clear handle so next tap retries.
                     if (sessionRepository.state.value.dualEncoder != null) {
                         sessionRepository.setDualEncoder(null)
                     }

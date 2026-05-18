@@ -3,11 +3,7 @@ package com.debanshu777.popp.ui.features.camera.usecase
 import com.debanshu777.popp.data.camera.CameraSessionRepository
 import javax.inject.Inject
 
-/**
- * Cycle through the preset zoom levels in [availableZoomLevels]. Picks the next level after
- * the current zoom value; wraps back to the first when the last is reached. No-op if the
- * camera is missing or zoom levels are empty.
- */
+/** Cycle through preset zoom levels in order, wrapping back to first after the last. */
 class CycleZoomUseCase @Inject constructor(
     private val sessionRepository: CameraSessionRepository,
 ) {

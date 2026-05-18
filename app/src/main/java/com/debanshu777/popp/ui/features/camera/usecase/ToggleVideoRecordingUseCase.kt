@@ -12,12 +12,8 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 
 /**
- * Single-camera video record toggle. If a recording is active → stop it (returns
- * [Result.Stopped]). Otherwise start a new one (returns [Result.Started]). Failure surfaces
- * a snackbar message via [Result.Failed]. The VM does the StateFlow / snackbar plumbing.
- *
- * MediaStore-options build runs on IO dispatcher; the actual `prepareRecording().start(...)`
- * hop back to main executor is handled by CameraX.
+ * Single-camera video record toggle. MediaStore-options build runs on [IoDispatcher];
+ * CameraX's `prepareRecording().start(...)` hop back to main is handled internally.
  */
 class ToggleVideoRecordingUseCase @Inject constructor(
     private val sessionRepository: CameraSessionRepository,

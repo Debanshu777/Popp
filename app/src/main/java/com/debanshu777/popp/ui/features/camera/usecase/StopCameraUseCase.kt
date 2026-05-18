@@ -4,13 +4,7 @@ import com.debanshu777.popp.data.camera.CameraProviderRepository
 import com.debanshu777.popp.data.camera.CameraSessionRepository
 import javax.inject.Inject
 
-/**
- * Tear down the active camera session: stop dual recording if any, release dual session,
- * unbind CameraX use cases, wipe the session repo. Display rotation is preserved (it's a UI
- * value, not a session one).
- *
- * Synchronous; CameraX `unbindAll()` is cheap and main-safe.
- */
+/** Tear down the active camera session. Display rotation is preserved (UI value). */
 class StopCameraUseCase @Inject constructor(
     private val providerRepository: CameraProviderRepository,
     private val sessionRepository: CameraSessionRepository,

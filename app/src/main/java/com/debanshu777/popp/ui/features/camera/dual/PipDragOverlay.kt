@@ -24,24 +24,20 @@ import kotlinx.coroutines.launch
 
 /**
  * Transparent hit-box overlay sized + positioned to match the PiP rect rendered by
- * [DualCameraRenderer]. Owns LOCAL gesture state — drag/pinch never write Compose state on
- * the hot path, so the gesture frame loop bypasses recomposition entirely:
+ * [DualCameraRenderer]. Drag/pinch mutates LOCAL state and writes the renderer's @Volatile
+ * fields directly — Compose recomposition is bypassed on the hot path:
  *
- *   pointer event → local Float mutate → renderer @Volatile field write → next GL frame
+ *   pointer event → local Float mutate → renderer @Volatile write → next GL frame
  *
  * Only on gesture RELEASE does the overlay call [onPlacementCommit] (which writes UiState).
- * That's the design that keeps drag at 60+ FPS even with the GL composite running.
+ * That's the design that keeps drag at 60+ FPS with the GL composite running.
  *
- * Geometry reads happen inside [Modifier.layout] — that's the layout phase, not composition.
- * Float field reads in `layout {}` re-measure without re-composing.
+ * Geometry reads happen inside [Modifier.layout] — layout phase, not composition. Float
+ * field reads in `layout {}` re-measure without re-composing.
  *
- * No visible border: the GL composite already draws the PiP quad with sharp edges; an overlay
- * border on top introduced a 2dp drift that made the rect look misaligned with the underlying
- * pixels. The hit zone is the full PiP rect — touch anywhere on the secondary feed grabs it.
- *
- * Why normalized coords? Renderer is canvas-agnostic; same normalized rect renders identically
- * to preview and encoder surfaces (encoder is dim-matched to viewport at record-start). One
- * drag updates both, including mid-recording.
+ * Coords are normalized so the same rect renders identically to preview and encoder
+ * surfaces (encoder is dim-matched to viewport at record-start), letting one drag update
+ * both — including mid-recording.
  */
 @Composable
 fun PipDragOverlay(
@@ -59,29 +55,26 @@ fun PipDragOverlay(
 
         val canvasAspect = canvasW / canvasH
 
-        // Local gesture state. Mutated each pointer frame WITHOUT triggering recomposition of
-        // the parent — the only Compose readers are inside Modifier.layout below (layout phase
-        // reads re-measure, don't re-compose).
+        // Local gesture state. Mutated each pointer frame WITHOUT triggering recomposition —
+        // the only Compose readers are inside Modifier.layout below (layout phase reads
+        // re-measure, don't re-compose).
         var localCx by remember { mutableFloatStateOf(pipNormCenterX) }
         var localCy by remember { mutableFloatStateOf(pipNormCenterY) }
         var localW by remember { mutableFloatStateOf(pipNormW) }
 
-        // Animatables for snap-on-release. We drive localCx/Cy from these during the animation
-        // and also push every animated value to the renderer so the GL composite slides with
-        // the overlay border.
+        // Animatables for snap-on-release. We push every animated value to the renderer too
+        // so the GL composite slides with the overlay border.
         val animCx = remember { Animatable(pipNormCenterX) }
         val animCy = remember { Animatable(pipNormCenterY) }
         val scope = rememberCoroutineScope()
 
-        // First-canvas seed: when we learn the real canvas aspect, recompute the canonical
+        // First-canvas seed: once we learn the real canvas aspect, recompute the canonical
         // bottom-right anchor so the initial rect lines up with the renderer's first draw.
-        // Runs once per canvas-size change.
         LaunchedEffect(canvasAspect) {
             val normH = (canvasAspect * localW) / PIP_ASPECT_W_OVER_H
             val halfW = localW / 2f
             val halfH = normH / 2f
-            // Bottom-right anchor with PIP_DEFAULT_MARGIN, unless user has already moved
-            // somewhere meaningfully different (skip if already inside the canvas).
+            // Bottom-right anchor unless user has already moved meaningfully inside the canvas.
             val needsReseed = localCy < halfH || localCy > 1f - halfH ||
                 localCx < halfW || localCx > 1f - halfW
             if (needsReseed) {
@@ -95,9 +88,8 @@ fun PipDragOverlay(
 
         Box(
             modifier = Modifier
-                // Size + offset computed in LAYOUT phase from local state. State reads in
-                // layout {} re-measure on change, no recomposition cost — this is what makes
-                // drag smooth.
+                // Size + offset computed in LAYOUT phase from local state — state reads in
+                // layout {} re-measure on change without recomposition.
                 .layout { measurable, _ ->
                     val normH = (canvasAspect * localW) / PIP_ASPECT_W_OVER_H
                     val wPx = (canvasW * localW).toInt().coerceAtLeast(1)
@@ -161,11 +153,11 @@ fun PipDragOverlay(
                             localCy = localCy.coerceIn(halfH, 1f - halfH)
 
                             active.forEach { it.consume() }
-                            // Push to GL renderer every frame — no UiState write, no recompose.
+                            // Push to renderer every frame — no UiState write, no recompose.
                             onPlacementLive(localCx, localCy, localW)
                         }
 
-                        // SNAP on release: nearest corner by quadrant of released center.
+                        // Snap on release: nearest corner by quadrant.
                         val finalNormH = (canvasAspect * localW) / PIP_ASPECT_W_OVER_H
                         val halfW = localW / 2f
                         val halfH = finalNormH / 2f
@@ -189,8 +181,7 @@ fun PipDragOverlay(
                                 localCy = value
                                 onPlacementLive(localCx, localCy, localW)
                             }
-                            // Commit AFTER Y settles (X usually shorter). One UiState write per
-                            // gesture — that's the entire recomposition cost of dragging PiP.
+                            // Commit after Y settles. One UiState write per gesture.
                             onPlacementCommit(snapCx, snapCy, localW)
                         }
                     }

@@ -62,7 +62,7 @@ class DefaultCameraSessionRepository @Inject constructor() : CameraSessionReposi
 
     override fun clearSession() {
         _state.update {
-            // Preserve display rotation across re-binds (it's a UI-driven value, not a session one).
+            // Preserve display rotation across re-binds — it's a UI-driven value, not a session one.
             CameraSessionState(displayRotationDegrees = it.displayRotationDegrees)
         }
     }

@@ -94,8 +94,8 @@ fun CameraScreen(
         }
     }
 
-    // Re-bind only when bindings actually change (lens facing, dual flag).
-    // GL primary/PiP swap (dualBackPrimary) does NOT rebind — handled by renderer flag.
+    // Re-bind only when lens facing / dual flag actually change. GL primary/PiP swap
+    // (dualBackPrimary) does NOT rebind — handled by a renderer @Volatile flag.
     LifecycleStartEffect(uiState.useFront, uiState.useDualCamera) {
         viewModel.startCamera(lifecycleOwner)
         onStopOrDispose {
@@ -103,14 +103,12 @@ fun CameraScreen(
         }
     }
 
-    // Push display rotation to the ViewModel whenever orientation changes. Compose owns the
-    // canonical rotation source via LocalView.display; ViewModel only caches/forwards.
-    // LocalConfiguration recomposes on configuration change, so keying on its orientation
-    // value triggers a re-read of the (possibly updated) display rotation.
+    // Re-read display rotation whenever configuration changes; LocalView.display is the
+    // canonical source — ViewModel only caches/forwards.
     val configuration = LocalConfiguration.current
     val view = LocalView.current
     LaunchedEffect(configuration.orientation) {
-        @Suppress("DEPRECATION") // view.display.rotation works on all our supported APIs
+        @Suppress("DEPRECATION") // view.display.rotation works on all supported APIs
         val degrees = when (view.display?.rotation) {
             Surface.ROTATION_0 -> 0
             Surface.ROTATION_90 -> 90
@@ -144,13 +142,8 @@ fun CameraScreen(
         }
     ) { _ ->
         if (uiState.useDualCamera) {
-            // GL composite path — own SurfaceView feeds renderer, which composites both
-            // cameras into a single texture. Live primary/PiP swap is a renderer flag flip.
-            // PipDragOverlay sits in the SAME bounds (padding+clip applied to the Box wrapper
-            // so the overlay's canvas-normalized math matches what the renderer draws).
-            // Tap on empty area cycles composite layout (PIP rect → circle → vsplit → hsplit
-            // → reaction strip). Tap gesture lives on the OUTER Box so PiP-layout taps land
-            // on the secondary feed go to the drag overlay instead (overlay sits on top).
+            // Tap on empty area cycles composite layout; PiP-layout taps that land on the
+            // secondary feed are consumed by the overlay (which sits on top).
             Box(
                 modifier = Modifier
                     .fillMaxSize()

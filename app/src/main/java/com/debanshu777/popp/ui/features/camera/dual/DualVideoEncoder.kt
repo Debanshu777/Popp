@@ -30,8 +30,7 @@ import kotlin.coroutines.coroutineContext
 private const val TAG = "DualVideoEncoder"
 
 private const val VIDEO_MIME = "video/avc"
-// Encoder buffer dims are passed in per-recording so the saved MP4 matches the on-screen
-// preview aspect ratio exactly. Bitrate / framerate / I-frame interval stay fixed.
+// Encoder dims are passed per-recording so saved MP4 matches preview aspect.
 private const val VIDEO_BITRATE = 6_000_000
 private const val VIDEO_FRAMERATE = 30
 private const val VIDEO_IFRAME_INTERVAL = 1
@@ -43,30 +42,20 @@ private const val AUDIO_BITRATE = 128_000
 private const val AUDIO_BUFFER_SIZE = 4 * 1024
 
 /**
- * Owns the MediaCodec H264 video encoder + AAC audio encoder + MediaMuxer for the GL
- * composite recording path.
+ * Owns the H264 video + AAC audio encoders + MediaMuxer for the GL composite recording path.
  *
- * Architecture:
- *  - Video: MediaCodec(H264) configured with COLOR_FormatSurface; createInputSurface()
- *    returns a Surface that becomes a 2nd eglSurface in DualCameraRenderer's EGL context.
- *    Renderer draws the composite to BOTH the preview eglSurface AND this encoder eglSurface
- *    each frame. Encoder turns those frames into NAL units.
- *  - Audio: AudioRecord (PCM16 mono 44.1kHz) on a coroutine on the injected IO dispatcher
- *    feeds raw bytes into MediaCodec(AAC).
- *  - Muxer: MediaMuxer (MP4) writes encoded video + audio NALU bundles to a MediaStore
- *    file descriptor. Tracks added on first INFO_OUTPUT_FORMAT_CHANGED for each codec, then
- *    muxer.start() once both are ready.
+ * Video: MediaCodec(H264) with COLOR_FormatSurface — `createInputSurface()` returns a Surface
+ *   wired as a 2nd eglSurface in [DualCameraRenderer]'s EGL context, so the renderer draws
+ *   the composite to both preview and encoder each frame.
+ * Audio: AudioRecord (PCM16 mono 44.1kHz) → MediaCodec(AAC).
+ * Muxer: MediaMuxer (MP4) writes to a MediaStore fd. Tracks added on first
+ *   INFO_OUTPUT_FORMAT_CHANGED per codec; muxer.start() once both are ready.
  *
- * Threading & lifecycle:
- *  - Internal [scope] uses [SupervisorJob] + the injected [ioDispatcher].
- *  - [start] launches a single orchestrator coroutine that fans out to video + audio child
- *    coroutines via [coroutineScope]. Orchestrator joins both children before tearing down
- *    shared resources (audioCodec, muxer, fd). This avoids the race where one loop releases
- *    a codec the other is still draining.
- *  - State is held in a sealed [State] with two cases: [State.Idle] and [State.Running].
- *    All resource handles live inside [State.Running] — immutable for the lifetime of one
- *    recording. Transition is atomic via [@Volatile] state field.
- *  - [stop] flips [stopRequested]; loops cooperatively flush, signal EOS, and exit.
+ * Threading: internal [scope] uses [SupervisorJob] + injected [ioDispatcher]. [start]
+ * launches a single orchestrator coroutine that fans out to video + audio child coroutines
+ * via [coroutineScope] and joins them before tearing down shared resources — avoids the
+ * race where one loop releases a codec the other is still draining. [stop] flips
+ * [stopRequested]; loops cooperatively flush, signal EOS, and exit.
  */
 class DualVideoEncoder(
     private val mediaStore: MediaStoreGateway,
@@ -77,10 +66,9 @@ class DualVideoEncoder(
 ) {
 
     /**
-     * Encoder lifecycle. [Running] groups every handle that lives exactly as long as a single
-     * recording — kept immutable so callers can snapshot the bundle without nullable juggling.
-     * Track indices and muxer-started flag remain class-level mutable coordination state since
-     * they evolve *during* [Running] in response to codec callbacks.
+     * [Running] groups every handle that lives exactly as long as a single recording — kept
+     * immutable so callers can snapshot without nullable juggling. Track indices and
+     * muxer-started flag remain class-level since they evolve during [Running].
      */
     private sealed interface State {
         data object Idle : State
@@ -109,17 +97,12 @@ class DualVideoEncoder(
 
     private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
-    /** The Surface MediaCodec exposes for video input. Wire this as the encoder eglSurface. */
+    /** The Surface MediaCodec exposes for video input. Wire as the encoder eglSurface. */
     val inputSurface: Surface?
         get() = (state as? State.Running)?.inputSurface
 
-    /** Optional callback for the recording finishing (e.g. update UI state, snackbar). */
     var onFinished: ((Uri?) -> Unit)? = null
 
-    /**
-     * Configure codecs + muxer + AudioRecord and start encoding loops. Returns true on
-     * successful start.
-     */
     @RequiresApi(Build.VERSION_CODES.O)
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
     fun start(): Boolean {
@@ -154,7 +137,7 @@ class DualVideoEncoder(
         }
     }
 
-    /** Signal end of stream. Orchestrator drains + cleans up + fires [onFinished]. */
+    /** Signal end of stream. Orchestrator drains, cleans up, and fires [onFinished]. */
     fun stop() {
         if (state !is State.Running) return
         stopRequested.set(true)
@@ -242,7 +225,6 @@ class DualVideoEncoder(
                 val outIdx = codec.dequeueOutputBuffer(info, 10_000L)
                 when {
                     outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                        // Encoder draining; loop spins until EOS reached.
                     }
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         synchronized(muxerLock) {
@@ -297,7 +279,6 @@ class DualVideoEncoder(
                 drainAudioOutput(running, codec, info)
                 if (stopRequested.get()) break
             }
-            // Final drain after EOS pushed.
             drainAudioOutput(running, codec, info, drainAll = true)
         } catch (e: Exception) {
             Log.e(TAG, "audioLoop", e)
@@ -348,10 +329,7 @@ class DualVideoEncoder(
         }
     }
 
-    /**
-     * Tear down every handle in [running]. Safe to call exactly once per Running. Best-effort
-     * — each release is wrapped because the encoder may already have errored out underneath.
-     */
+    /** Best-effort tear down. Safe to call exactly once per Running. */
     private fun releaseResources(running: State.Running) {
         try { running.audioCodec.stop(); running.audioCodec.release() } catch (_: Exception) {}
         try { running.videoCodec.stop(); running.videoCodec.release() } catch (_: Exception) {}

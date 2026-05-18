@@ -4,11 +4,8 @@ import com.debanshu777.popp.data.camera.CameraSessionRepository
 import javax.inject.Inject
 
 /**
- * Push the current display rotation (degrees) into both the session repository (so other use
- * cases / capture flows can read it without a separate channel) and the live dual session
- * (so CameraX `Preview.targetRotation` updates → SurfaceTexture transform rotates).
- *
- * Runs synchronously; both setters are non-blocking flow writes.
+ * Push display rotation (degrees) into the session repo AND the live dual session (so
+ * `Preview.targetRotation` updates → SurfaceTexture transform rotates).
  */
 class SetDisplayRotationUseCase @Inject constructor(
     private val sessionRepository: CameraSessionRepository,

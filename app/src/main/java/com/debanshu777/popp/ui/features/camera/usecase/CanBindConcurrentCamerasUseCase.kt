@@ -5,10 +5,7 @@ import androidx.camera.core.CameraSelector
 import com.debanshu777.popp.data.camera.CameraProviderRepository
 import javax.inject.Inject
 
-/**
- * Returns true iff the device exposes a back+front concurrent camera pair AND CameraX agrees
- * it's bindable. Pure read — no state mutation.
- */
+/** True iff device exposes back+front concurrent pair AND CameraX agrees it's bindable. */
 class CanBindConcurrentCamerasUseCase @Inject constructor(
     private val providerRepository: CameraProviderRepository
 ) {

@@ -10,11 +10,8 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 
 /**
- * Singleton-scoped dispatchers. Use cases / repositories should declare an injected
- * `@IoDispatcher CoroutineDispatcher` rather than referencing `Dispatchers.IO` directly so
- * tests can substitute a test dispatcher.
- *
- * No `@MainDispatcher` because `viewModelScope` already runs on `Dispatchers.Main.immediate`.
+ * Singleton-scoped dispatchers. Inject `@IoDispatcher` / `@DefaultDispatcher` instead of
+ * referencing `Dispatchers.IO` directly so tests can substitute a test dispatcher.
  */
 @Module
 @InstallIn(SingletonComponent::class)

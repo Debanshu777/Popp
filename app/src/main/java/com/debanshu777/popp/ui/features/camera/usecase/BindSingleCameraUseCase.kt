@@ -18,12 +18,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * Bind a single camera (back or front depending on [useFront]) with Preview + ImageCapture
- * (ZSL) + VideoCapture(HIGHEST). Surface request from Preview is pushed into the session
- * repository so the Composable can render via `CameraXViewfinder`.
- *
- * CameraX binding MUST run on the main thread — we force `Main.immediate` regardless of
- * caller dispatcher. The work itself is fast (no IO).
+ * Bind single camera (back/front per [useFront]) with Preview + ImageCapture(ZSL) +
+ * VideoCapture(HIGHEST). CameraX binding MUST run on the main thread → force
+ * `Main.immediate` regardless of caller dispatcher.
  */
 class BindSingleCameraUseCase @Inject constructor(
     private val providerRepository: CameraProviderRepository,

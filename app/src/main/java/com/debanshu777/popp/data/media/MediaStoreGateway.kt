@@ -20,14 +20,9 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 /**
- * Central seam for all MediaStore *writes* (photos, videos, dual-recorded MP4). Holds the
- * `@ApplicationContext` so use cases / encoders don't have to. Bundles together the three
- * recurring needs:
- *  - ContentValues + RELATIVE_PATH + MIME scaffolding for image/video inserts
- *  - The CameraX `prepareRecording(context, ...)` Context dependency (hidden here)
- *  - Pending-video lifecycle for the dual-camera MediaMuxer path (Q-only IS_PENDING flag)
- *
- * Reads (gallery queries) stay in [LocalMediaRepository] — different role.
+ * Central seam for all MediaStore *writes* (photos, videos, dual-recorded MP4). Owns the
+ * `@ApplicationContext` and the pending-video lifecycle (Q+ IS_PENDING flag) so use cases
+ * and encoders don't have to touch either. Reads live in [LocalMediaRepository].
  */
 @Singleton
 class MediaStoreGateway @Inject constructor(
@@ -69,21 +64,16 @@ class MediaStoreGateway @Inject constructor(
         ).setContentValues(values).build()
     }
 
-    /**
-     * CameraX `VideoCapture.output.prepareRecording(context, ...)` needs an Android Context.
-     * Hidden here so the use case stays Context-free.
-     */
     fun prepareVideoRecording(
         capture: VideoCapture<Recorder>,
         options: MediaStoreOutputOptions,
     ): PendingRecording = capture.output.prepareRecording(context, options)
 
     /**
-     * Insert a pending video row + open the MediaStore file descriptor for the dual-recording
-     * MediaMuxer path. On Q+ the row is marked IS_PENDING=1 until [finalizePendingVideo] flips
-     * it back. Pre-Q has no pending bit; the row is visible immediately and finalize is a no-op.
-     *
-     * Returns null on insert/openFd failure.
+     * Insert a pending video row + open a MediaStore file descriptor for the dual-recording
+     * MediaMuxer path. On Q+ the row is marked IS_PENDING=1 until [finalizePendingVideo]
+     * flips it; pre-Q the row is visible immediately and finalize is a no-op. Returns null
+     * on insert/openFd failure.
      */
     fun insertPendingVideo(name: String): PendingVideo? {
         val values = ContentValues().apply {

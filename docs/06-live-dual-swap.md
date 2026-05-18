@@ -394,7 +394,28 @@ override fun surfaceChanged(holder, format, width, height) {
 
 Same gating as the original implementation — the dual button only appears in Video mode on devices with `FEATURE_CAMERA_CONCURRENT`. Cameraswitch in dual now flips primary/PiP without restriction, including mid-recording.
 
-## Debugging notes (for the next person)
+## Composite layouts (`DualLayout`)
+
+The shader can do more than PiP. `DualLayout` (enum at `ui/features/camera/dual/DualLayout.kt`) enumerates the composite variants the renderer knows how to draw; each maps to a branch in `DualCameraRenderer.drawToSurface` (`DualCameraRenderer.kt:541`):
+
+| Variant | Geometry | PiP gesture |
+|---|---|---|
+| `PIP_RECT` | Primary fills canvas, secondary in rounded rect | yes |
+| `PIP_CIRCLE` | Primary fills canvas, secondary in circular mask | yes |
+| `SPLIT_VERTICAL` | Two stacked halves (primary top, secondary bottom) | no |
+| `SPLIT_HORIZONTAL` | Two side-by-side halves | no |
+| `REACTION_STRIP` | Primary fills, secondary as thin top strip (`REACTION_STRIP_NORM_H = 0.28`) | no |
+
+`DualLayout.next()` cycles in declaration order; `supportsPipGesture` returns true only for the PiP variants (drag/pinch overlay binds itself off otherwise).
+
+The cycle entry point is `CameraViewModel.cycleDualLayout()` (`CameraViewModel.kt:261`), bound to a tap on the GL preview area. It writes the next variant into `CameraUiState.dualLayout` AND pushes it into the renderer via `DualCameraSession.setLayout(...)`. Two guards:
+
+- **Mode guard**: no-op outside dual mode.
+- **Record guard**: while `isRecording` or `dualEncoder != null`, cycle is blocked with snackbar "Stop recording to change layout". Reason: the encoder canvas is dim-locked at record-start, so a geometry change mid-stream would distort the saved MP4 differently from preview.
+
+Adding a new variant means: enum entry + `drawToSurface` branch + (if it exposes a movable secondary) update `supportsPipGesture` to advertise it. The PiP overlay code only enables itself when `supportsPipGesture` is true, so a new non-gestural variant needs no overlay changes.
+
+
 
 If preview comes out tilted 90° CCW with both cameras tilted the same direction → **CameraX's SurfaceTexture transform already baked the rotation, and someone added a UV rotation on top.** Check `buildTexMatrix` for any `Matrix.rotateM(rotationDegrees, ...)` calls.
 

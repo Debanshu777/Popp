@@ -10,13 +10,8 @@ import javax.inject.Inject
 /**
  * Top-level camera bring-up. Awaits the CameraX provider, unbinds anything stale, then
  * routes to either [BindDualCameraUseCase] (Video + dual flag + device supports concurrent)
- * or [BindSingleCameraUseCase].
- *
- * CAMERA permission is checked at activity entry via accompanist-permissions; no
- * per-call-site check needed (matches CameraX convention — its own `bindToLifecycle` is not
- * `@RequiresPermission`-annotated).
- *
- * Returns a [Result] describing which path was taken so the VM can wire its observers.
+ * or [BindSingleCameraUseCase]. Returns a [Result] describing which path was taken so the
+ * VM can wire its observers.
  */
 class StartCameraUseCase @Inject constructor(
     private val providerRepository: CameraProviderRepository,
@@ -45,7 +40,6 @@ class StartCameraUseCase @Inject constructor(
             val provider = providerRepository.awaitProvider()
             sessionRepository.setProvider(provider)
 
-            // Release any prior recording + provider bindings.
             stopDualRecordingIfActive()
             sessionRepository.setDualSession(null)
             providerRepository.unbindAll(provider)
@@ -56,15 +50,12 @@ class StartCameraUseCase @Inject constructor(
                     .fold(
                         onSuccess = { Result.Dual(it) },
                         onFailure = {
-                            // Dual bind threw — fall back to single.
                             bindSingleCamera(provider, lifecycleOwner, useFront)
                             Result.DualUnsupported(Result.Single)
                         },
                     )
             } else {
                 if (wantsDual) {
-                    // Caller requested dual but device doesn't support it — UI snackbar
-                    // will be shown by the VM.
                     bindSingleCamera(provider, lifecycleOwner, useFront)
                     Result.DualUnsupported(Result.Single)
                 } else {

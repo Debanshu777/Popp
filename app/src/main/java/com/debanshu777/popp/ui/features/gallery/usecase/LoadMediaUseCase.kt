@@ -8,15 +8,8 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.withContext
 
 /**
- * Loads all media (images + videos) tagged with Popp's filename prefixes. MediaStore query is
- * blocking, so this runs on the injected IO dispatcher; ViewModel just launches in
- * `viewModelScope` (main).
- *
- * The underlying [MediaRepository] already wraps its work in `withContext(Dispatchers.IO)`
- * — we wrap again here with the injected dispatcher so tests can substitute a
- * `TestDispatcher` and run synchronously. The outer `withContext(io) { repo.getAllMedia() }`
- * still hops to the test dispatcher; the inner production `Dispatchers.IO` would not be
- * overridden, but the test only verifies the call happens, not what dispatcher.
+ * Loads all media tagged with Popp's filename prefixes. MediaStore query is blocking →
+ * injected IO dispatcher (so tests can substitute a TestDispatcher).
  */
 class LoadMediaUseCase @Inject constructor(
     private val mediaRepository: MediaRepository,

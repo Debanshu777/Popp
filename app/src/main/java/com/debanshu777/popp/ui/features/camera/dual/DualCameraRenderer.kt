@@ -23,20 +23,16 @@ private const val TAG = "DualCameraRenderer"
 private const val EGL_RECORDABLE_ANDROID = 0x3142
 
 /**
- * Composites two camera SurfaceTextures (back + front) into a single output surface.
+ * Composites two camera SurfaceTextures (back + front) into one output surface.
  *
- * Architecture:
- *  - Owns a dedicated GL render thread.
- *  - Sets up EGL14 context with a "primary" eglSurface backed by a SurfaceView's Surface.
- *  - Allocates 2 OES external textures, one per camera. Each is wrapped in a SurfaceTexture
- *    that gets handed to a CameraX `Preview.surfaceProvider`.
- *  - Each frame: draws fullscreen quad with the *primary* camera's texture, then a smaller
- *    PiP quad with the *secondary* camera's texture, then swaps buffers.
- *  - The "primary" decision is a [Volatile] [Boolean] — flippable from any thread without
- *    rebinding cameras or touching EGL state. This is what enables live mid-recording swap.
+ * Owns a dedicated GL render thread + EGL14 context with a "primary" eglSurface backed by a
+ * SurfaceView's Surface. Allocates 2 OES external textures (one per camera), each wrapped in
+ * a SurfaceTexture handed to a CameraX `Preview.surfaceProvider`. Each frame draws the
+ * primary camera fullscreen + the secondary in a PiP quad. Primary is a [Volatile] flag —
+ * flippable from any thread without rebinding cameras or touching EGL state (live swap).
  *
- * Phase 2 will add a 2nd eglSurface (encoder input) so each frame draws to BOTH preview
- * AND encoder. Phase 1 implements preview-only.
+ * Encoder support: a 2nd eglSurface (MediaCodec input) shares the EGL context, so each frame
+ * is drawn to BOTH preview and encoder.
  */
 class DualCameraRenderer {
 
@@ -46,36 +42,30 @@ class DualCameraRenderer {
     @Volatile
     var backPrimary: Boolean = true
 
-    /**
-     * Active composite layout. Read once per frame by [drawToSurface] and dispatched to a
-     * layout-specific draw routine. Same field drives BOTH preview and encoder draws so a tap
-     * lands in the saved MP4 if changed pre-record (changes are blocked while recording).
-     */
+    /** Active composite layout. Read once per frame; same field drives preview + encoder. */
     @Volatile
     var layout: DualLayout = DualLayout.PIP_RECT
 
     /**
-     * PiP placement in canvas-normalized coords. Coords are TOP-LEFT origin: (0,0)=top-left,
-     * (1,1)=bottom-right of the visible canvas. [pipNormW] is fraction of canvas width; height
-     * derived to keep [PIP_ASPECT_W_OVER_H] portrait shape. Volatile = thread-safe writes from
-     * UI thread, reads from GL render thread without locks. Same field reads drive both
-     * preview and encoder draws so a mid-record drag lands seamlessly in the MP4.
+     * PiP placement in canvas-normalized coords (TOP-LEFT origin). [pipNormW] is fraction of
+     * canvas width; height derived to keep [PIP_ASPECT_W_OVER_H]. Volatile = lock-free writes
+     * from UI thread, reads from GL render thread. Same fields drive preview + encoder so a
+     * mid-record drag lands seamlessly in the MP4.
      */
     @Volatile
     var pipNormCenterX: Float = 1f - PIP_DEFAULT_MARGIN - PIP_DEFAULT_NORM_W / 2f
 
     @Volatile
     var pipNormCenterY: Float =
-        1f - PIP_DEFAULT_MARGIN - PIP_DEFAULT_NORM_W / 2f  // refined in drawToSurface using viewport aspect
+        1f - PIP_DEFAULT_MARGIN - PIP_DEFAULT_NORM_W / 2f
 
     @Volatile
     var pipNormW: Float = PIP_DEFAULT_NORM_W
 
     /**
-     * Display rotation in degrees (0/90/180/270). Camera sensor is landscape natively;
-     * when device is portrait we rotate the preview UV coords by this angle so the user
-     * sees an upright frame. Encoder is unaffected — it stays sensor-native landscape and
-     * the MP4 muxer's orientationHint tells players to rotate on playback.
+     * Display rotation degrees (0/90/180/270). Used to rotate preview UV coords for upright
+     * portrait. Encoder is unaffected — it stays sensor-native and the MP4 muxer's
+     * orientationHint tells players to rotate on playback.
      */
     @Volatile
     var displayRotationDegrees: Int = 0
@@ -87,12 +77,9 @@ class DualCameraRenderer {
     private var encoderSurface: EGLSurface = EGL14.EGL_NO_SURFACE
 
     /**
-     * Track the Android Surface backing previewSurface. SurfaceHolder may deliver a brand-new
-     * Surface on visibility/rotation/size changes; comparing identity here lets us re-create
-     * the eglSurface instead of silently rendering to a dead buffer.
-     *
-     * Render-thread-only: both reads and writes occur inside [post] blocks. No [@Volatile]
-     * needed.
+     * Track the Android Surface backing previewSurface. SurfaceHolder may deliver a new
+     * Surface on visibility/rotation/size changes; identity comparison here lets us
+     * re-create the eglSurface instead of rendering to a dead buffer. Render-thread-only.
      */
     private var currentPreviewAndroidSurface: Surface? = null
 
@@ -126,10 +113,9 @@ class DualCameraRenderer {
     private val tmpMatrix = FloatArray(16)
 
     /**
-     * Per-camera negotiated buffer size (post-CameraX resolution selection). Defaults to
-     * 1280×720 so the first few frames before [setBufferSize] is called still render sanely.
-     * Drives aspect-correct UV crop math in [buildTexMatrix]. Render-thread-only — writes go
-     * through [post], reads happen in [buildTexMatrix] on the render thread.
+     * Per-camera negotiated buffer size (post-CameraX resolution selection). Defaults so
+     * the first few frames before [setBufferSize] is called render sanely. Drives
+     * aspect-correct UV crop math in [buildTexMatrix]. Render-thread-only.
      */
     var backBufferWidth: Int = 1280
     var backBufferHeight: Int = 720
@@ -138,9 +124,8 @@ class DualCameraRenderer {
 
     /**
      * Per-camera sensor mount orientation in degrees. Real values come from
-     * [CameraInfo.sensorRotationDegrees] after CameraX bind; defaults reflect typical
-     * Android phones (back=90, front=270) so first frames are upright even before the
-     * session pushes real values. Render-thread-only — same access pattern as buffer dims.
+     * [CameraInfo.sensorRotationDegrees] after bind; defaults reflect typical Android phones
+     * (back=90, front=270) so first frames are upright. Render-thread-only.
      */
     var backSensorRotationDegrees: Int = 90
     var frontSensorRotationDegrees: Int = 270
@@ -166,7 +151,6 @@ class DualCameraRenderer {
     /** First frame timestamp ns; used to rebase camera SurfaceTexture timestamps to start at 0. */
     private var firstFrameTimestampNs: Long = -1L
 
-    /** Initialize EGL + GL state. Must be called before [surfaceTextureFor] / draws. */
     fun init(outputSurface: Surface, width: Int, height: Int, onReady: () -> Unit) {
         post {
             try {
@@ -182,16 +166,12 @@ class DualCameraRenderer {
         }
     }
 
-    /**
-     * Returns the SurfaceTexture for a given facing. Caller wraps in [Surface] and hands to
-     * `Preview.setSurfaceProvider`. Safe to call after [init]'s onReady fires.
-     */
+    /** SurfaceTexture for a given facing. Caller wraps in [Surface] for `Preview.setSurfaceProvider`. */
     fun surfaceTextureFor(facing: CameraFacing): SurfaceTexture? = when (facing) {
         CameraFacing.BACK -> backSurfaceTexture
         CameraFacing.FRONT -> frontSurfaceTexture
     }
 
-    /** Updates viewport size (call from SurfaceHolder.surfaceChanged). */
     fun onSurfaceSizeChanged(width: Int, height: Int) {
         post {
             viewportWidth = width
@@ -200,14 +180,10 @@ class DualCameraRenderer {
     }
 
     /**
-     * Called whenever Compose delivers a Surface (initial bind AND any subsequent change due
-     * to size/rotation/visibility). If the Android Surface identity changed since last bind,
-     * we destroy the stale previewSurface eglSurface and re-create one against the new
-     * Surface. Otherwise just update viewport dims.
-     *
-     * Without this re-attach, rotating the device while in dual mode produces a black or
-     * frozen preview because SurfaceHolder hands us a fresh Surface but the eglSurface still
-     * points at the old (now invalid) producer.
+     * Called whenever Compose delivers a Surface. If the Android Surface identity changed,
+     * destroy the stale previewSurface and re-create against the new one — without this,
+     * rotating in dual mode shows a black/frozen preview because SurfaceHolder hands us a
+     * fresh Surface but the eglSurface still points at the dead producer.
      */
     fun onPreviewSurface(surface: Surface, width: Int, height: Int) {
         post {
@@ -242,9 +218,8 @@ class DualCameraRenderer {
 
     /**
      * Push the camera's actually-negotiated buffer size to the renderer. Call from
-     * `Preview.setSurfaceProvider` after reading `SurfaceRequest.resolution`. Also
-     * sets the SurfaceTexture default buffer size as a belt-and-suspenders hint to the
-     * producer (Camera2 will override it if it disagrees, but most devices honor it).
+     * `Preview.setSurfaceProvider` after reading `SurfaceRequest.resolution`. Also sets the
+     * SurfaceTexture default buffer size as a producer hint (Camera2 may override).
      */
     fun setBufferSize(facing: CameraFacing, width: Int, height: Int) {
         post {
@@ -265,9 +240,8 @@ class DualCameraRenderer {
     }
 
     /**
-     * Push per-camera sensor mount orientation. Read from `CameraInfo.sensorRotationDegrees`
-     * after `provider.bindToLifecycle(...)`. Effective UV rotation is computed inside
-     * [buildTexMatrix] as `(sensor - display + 360) % 360`.
+     * Per-camera sensor mount orientation, from `CameraInfo.sensorRotationDegrees`.
+     * Effective UV rotation = `(sensor - display + 360) % 360`.
      */
     fun setSensorRotation(facing: CameraFacing, degrees: Int) {
         post {
@@ -280,12 +254,10 @@ class DualCameraRenderer {
 
     /**
      * Attach a MediaCodec input Surface as a 2nd eglSurface in the same EGL context. After
-     * this, every drawFrame() will render to BOTH preview AND encoder. Pass `null` to
-     * detach (recording stopped).
+     * this, every drawFrame() renders to BOTH preview AND encoder. Pass `null` to detach.
      */
     fun setEncoderSurface(surface: Surface?, width: Int, height: Int) {
         post {
-            // Detach old encoder surface if any.
             if (encoderSurface != EGL14.EGL_NO_SURFACE) {
                 EGL14.eglDestroySurface(eglDisplay, encoderSurface)
                 encoderSurface = EGL14.EGL_NO_SURFACE
@@ -293,7 +265,7 @@ class DualCameraRenderer {
             encoderInputSurface = surface
             encoderWidth = width
             encoderHeight = height
-            // Reset PTS baseline so the first encoded frame is at timestamp 0.
+            // Reset PTS baseline so first encoded frame is at timestamp 0.
             firstFrameTimestampNs = -1L
             if (surface != null && eglConfig != null) {
                 val attribs = intArrayOf(EGL14.EGL_NONE)
@@ -341,8 +313,6 @@ class DualCameraRenderer {
         }
     }
 
-    // ---------------- EGL setup ----------------
-
     private fun setupEgl(outputSurface: Surface) {
         eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
         check(eglDisplay != EGL14.EGL_NO_DISPLAY) { "eglGetDisplay failed" }
@@ -355,7 +325,7 @@ class DualCameraRenderer {
             EGL14.EGL_BLUE_SIZE, 8,
             EGL14.EGL_ALPHA_SIZE, 8,
             EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-            EGL_RECORDABLE_ANDROID, 1, // for Phase 2 encoder eglSurface compat
+            EGL_RECORDABLE_ANDROID, 1, // required for the encoder eglSurface to be compatible
             EGL14.EGL_NONE
         )
         val configs = arrayOfNulls<EGLConfig>(1)
@@ -470,8 +440,6 @@ class DualCameraRenderer {
         return shader
     }
 
-    // ---------------- Render ----------------
-
     private fun drawFrame() {
         if (released || program == 0) return
         if (viewportWidth == 0 || viewportHeight == 0) return
@@ -498,9 +466,6 @@ class DualCameraRenderer {
             0L
         }
 
-        // Single coordinate frame for both targets: display-upright. Encoder buffer is now
-        // portrait (e.g. 720×1280) too — no orientationHint trickery, no sensor-native split.
-        // Same display rotation applied to both, so what user sees on screen lands in MP4.
         drawToSurface(
             target = previewSurface,
             width = viewportWidth,
@@ -635,7 +600,6 @@ class DualCameraRenderer {
     ) {
         val canvasAspect = width.toFloat() / height.toFloat()
 
-        // ---- Primary: fills the entire viewport ----
         val fillMvp = buildPlacementMvp(1f, 1f, 0f, 0f)
         primary.st.getTransformMatrix(texMatrix)
         val primaryTex = buildTexMatrix(
@@ -650,14 +614,10 @@ class DualCameraRenderer {
         GLES20.glUniform1f(uMaskCircleLoc, 0f)
         drawQuad(primary.texId, fillMvp, primaryTex)
 
-        // ---- PiP: position + width driven by @Volatile fields so UI drag/pinch lands here
-        // every frame. Height derived to lock rect aspect at PIP_ASPECT_W_OVER_H (portrait —
-        // matches the camera buffer's display-upright aspect, so secondary frame fills with
-        // no UV crop). Coords incoming as TOP-LEFT origin normalized [0,1]; clip-space Y flip
-        // applied below. Position is CLAMPED here (not only in UI) so any caller — even a
-        // stale state read — can't push PiP off-canvas. ----
+        // PiP: position + width driven by @Volatile fields so UI drag/pinch lands here every
+        // frame. Position clamped here (not only in UI) so a stale caller can't push PiP
+        // off-canvas. Coords are TOP-LEFT origin; clip-space Y flip applied below.
         val pipNormWLocal = pipNormW.coerceIn(PIP_MIN_NORM_W, PIP_MAX_NORM_W)
-        // pipNormH chosen so rect pixel aspect == PIP_ASPECT_W_OVER_H.
         // Circle variant uses square pixel aspect (1:1) so the disc isn't an ellipse.
         val pipPixelAspect = if (circle) 1f else PIP_ASPECT_W_OVER_H
         val pipNormH = (canvasAspect * pipNormWLocal) / pipPixelAspect
@@ -693,7 +653,6 @@ class DualCameraRenderer {
         displayRotationDeg: Int,
         vertical: Boolean,
     ) {
-        // Each half occupies half the canvas. Placement aspect = half rect's pixel aspect.
         val halfAspect = if (vertical) {
             (width / 2f) / height.toFloat()
         } else {
@@ -744,7 +703,6 @@ class DualCameraRenderer {
     ) {
         val canvasAspect = width.toFloat() / height.toFloat()
 
-        // Primary fill
         primary.st.getTransformMatrix(texMatrix)
         val primaryTex = buildTexMatrix(
             stMatrix = texMatrix,
@@ -758,10 +716,7 @@ class DualCameraRenderer {
         GLES20.glUniform1f(uMaskCircleLoc, 0f)
         drawQuad(primary.texId, buildPlacementMvp(1f, 1f, 0f, 0f), primaryTex)
 
-        // Strip: full canvas width, REACTION_STRIP_NORM_H fraction of canvas height pinned top.
         val stripNormH = REACTION_STRIP_NORM_H
-        // MVP scale Y by stripNormH (clip-space half-height = stripNormH * 1.0).
-        // Center Y in clip space: top edge at +1, center of strip at +1 - stripNormH.
         val stripCenterClipY = 1f - stripNormH
         val stripMvp = buildPlacementMvp(1f, stripNormH, 0f, stripCenterClipY)
         val stripPixelAspect = width.toFloat() / (height * stripNormH)
@@ -802,18 +757,18 @@ class DualCameraRenderer {
      *
      * KEY INVARIANT: CameraX `Preview` already bakes the display-upright rotation into the
      * `SurfaceTexture.getTransformMatrix(...)` value (driven by `Preview.setTargetRotation`).
-     * Sampling at unit UV after applying the ST matrix yields a display-upright frame. We do
-     * NOT add another rotation here — doing so double-rotates by [sensorRotationDeg] and was
-     * the cause of the 90° CCW preview tilt seen in dual mode.
+     * Sampling at unit UV after applying the ST matrix yields a display-upright frame. Adding
+     * another rotation here double-rotates by [sensorRotationDeg] — was the cause of the 90°
+     * CCW preview tilt seen in dual mode.
      *
-     * What we still do locally:
-     *   1. Apply the ST matrix (handles GL Y-flip + the rotation CameraX baked in).
-     *   2. Center-crop UV against the PLACEMENT rect's aspect — buffer's display-upright dims
-     *      depend on whether the ST matrix swaps axes (it does for sensor∥display offsets of
-     *      90/270, which is the common portrait case).
+     * Local steps:
+     *   1. Apply ST matrix (handles GL Y-flip + CameraX-baked rotation).
+     *   2. Center-crop UV against the PLACEMENT rect's aspect — display-upright dims depend
+     *      on whether the ST matrix swaps axes (90/270 sensor∥display deltas, the common
+     *      portrait case).
      *   3. For front-facing camera, mirror X in display space (selfie convention). Built as
-     *      the OUTERMOST UV transform so it always flips along the visible X axis regardless
-     *      of how CameraX rotated the buffer.
+     *      OUTERMOST UV transform so it always flips along the visible X axis regardless of
+     *      how CameraX rotated the buffer.
      */
     private fun buildTexMatrix(
         stMatrix: FloatArray,
@@ -824,8 +779,7 @@ class DualCameraRenderer {
         displayRotationDeg: Int,
         mirrorX: Boolean
     ): FloatArray {
-        // Whether CameraX-rotated buffer ends up with axes swapped vs sensor-native dims.
-        // For the typical phone in portrait (display=0, back=90 / front=270), swap = true →
+        // For typical phone in portrait (display=0, back=90 / front=270), axesSwapped=true →
         // display-upright dims = (bufH, bufW) i.e. portrait.
         val rotationDelta = ((sensorRotationDeg - displayRotationDeg) % 360 + 360) % 360
         val axesSwapped = rotationDelta == 90 || rotationDelta == 270
@@ -853,7 +807,6 @@ class DualCameraRenderer {
         Matrix.scaleM(local, 0, cropX, cropY, 1f)
         Matrix.translateM(local, 0, -0.5f, -0.5f, 0f)
 
-        // Final = ST * local
         val result = FloatArray(16)
         Matrix.multiplyMM(result, 0, stMatrix, 0, local, 0)
         return result
@@ -892,7 +845,6 @@ const val PIP_ASPECT_W_OVER_H: Float = 9f / 16f
 /** Reaction-strip layout: secondary occupies this fraction of canvas height pinned to top. */
 const val REACTION_STRIP_NORM_H: Float = 0.28f
 
-// Fullscreen quad in clip space (TRIANGLE_STRIP order).
 private val FULL_QUAD_COORDS = floatArrayOf(
     -1f, -1f,
     1f, -1f,
@@ -900,7 +852,6 @@ private val FULL_QUAD_COORDS = floatArrayOf(
     1f, 1f
 )
 
-// UV coords (origin bottom-left for OES); transformed by uTexMatrix at draw time.
 private val TEX_COORDS = floatArrayOf(
     0f, 0f,
     1f, 0f,
@@ -918,7 +869,6 @@ varying vec2 vLocalCoord;
 void main() {
     gl_Position = uMvpMatrix * aPosition;
     vTexCoord = (uTexMatrix * aTexCoord).xy;
-    // Local quad UV in [0,1] (aTexCoord matches FULL_QUAD vertex order).
     vLocalCoord = aTexCoord.xy;
 }
 """

@@ -14,13 +14,8 @@ import kotlinx.coroutines.withContext
 
 /**
  * Suspend until a Compose-owned [DualPreviewTarget] arrives in the session repo, then build
- * + start a [DualCameraSession]. The session is parked into the repo so other use cases
- * (ToggleDualRecording, ToggleCameraFacing) can reach it.
- *
- * The `onPrimaryReady` callback fires once the GL renderer has a real primary CameraInfo,
- * so the VM can attach torch/zoom observers to the correct camera.
- *
- * Runs on Main.immediate (CameraX bind contract).
+ * and start a [DualCameraSession]. Bind runs on `Main.immediate` (CameraX requirement).
+ * The `onPrimaryReady` callback fires once the GL renderer has a real primary CameraInfo.
  */
 class BindDualCameraUseCase @Inject constructor(
     private val sessionRepository: CameraSessionRepository,
@@ -30,7 +25,6 @@ class BindDualCameraUseCase @Inject constructor(
         lifecycleOwner: LifecycleOwner,
         onPrimaryReady: (DualCameraSession) -> Unit,
     ): Result<DualCameraSession> = runCatching {
-        // Wait for Compose to deliver the SurfaceView Surface.
         val target: DualPreviewTarget = sessionRepository.state
             .map { it.dualPreviewTarget }
             .filterNotNull()
@@ -39,8 +33,7 @@ class BindDualCameraUseCase @Inject constructor(
         withContext(Dispatchers.Main.immediate) {
             val session = DualCameraSession()
             sessionRepository.setDualSession(session)
-            // Push cached display rotation into the session before start so the first frames
-            // are upright.
+            // Push cached display rotation BEFORE start so first frames are upright.
             session.setDisplayRotationDegrees(sessionRepository.state.value.displayRotationDegrees)
             session.start(
                 provider = provider,
@@ -50,8 +43,8 @@ class BindDualCameraUseCase @Inject constructor(
                 height = target.height,
                 onPrimaryChanged = { onPrimaryReady(session) },
             )
-            // Dual path doesn't bind ImageCapture/VideoCapture — clear those so any photo /
-            // single-cam record attempt fails fast.
+            // Dual path doesn't bind ImageCapture/VideoCapture — null them so any single-cam
+            // photo/record attempt fails fast.
             sessionRepository.setSingleCameraBinding(
                 camera = null,
                 imageCapture = null,

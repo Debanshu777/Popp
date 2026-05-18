@@ -71,7 +71,43 @@ The trade-off: any code path that forgets to clean up via `StopCameraUseCase` le
 
 ## Returning sealed `Result` from action use cases
 
-`ToggleVideoRecordingUseCase` and `ToggleDualRecordingUseCase` return a sealed `Result` (`Started`/`Stopped`/`Failed(reason)`) instead of throwing. The VM does:
+Three use cases return their own sealed `Result` union instead of throwing. Each variant maps to a distinct UI follow-up the VM needs to perform:
+
+### `StartCameraUseCase.Result`
+
+```kotlin
+sealed interface Result {
+    data object Single : Result                              // single-cam bound
+    data class Dual(val session: DualCameraSession) : Result // dual-cam bound; VM stores session ref
+    data class DualUnsupported(val fallbackToSingle: Single) : Result
+                                                             // wanted dual but device/perm blocked it;
+                                                             // fell back to single. VM shows snackbar
+                                                             // and flips dualEnabled off in UiState.
+    data class Failed(val reason: String) : Result          // provider await or bind threw
+}
+```
+
+The orchestrator handles the gating internally: dual is attempted only when `selectedMode == Video && useDualCamera && canBindConcurrentCameras(...)`, and falls back to single on `BindDualCameraUseCase` failure. The VM only has to switch on the outer Result.
+
+### `ToggleVideoRecordingUseCase.Result` / `ToggleDualRecordingUseCase.Result`
+
+```kotlin
+// single-cam
+sealed interface Result {
+    data object Started : Result
+    data object Stopped : Result
+    data class Failed(val reason: String) : Result
+}
+
+// dual-cam (same shape, Started carries the encoder handle)
+sealed interface Result {
+    data class Started(val encoder: DualVideoEncoder) : Result
+    data object Stopped : Result
+    data class Failed(val reason: String) : Result
+}
+```
+
+The VM does:
 
 ```kotlin
 when (val r = toggleVideoRecordingUseCase()) {
@@ -81,7 +117,11 @@ when (val r = toggleVideoRecordingUseCase()) {
 }
 ```
 
-This keeps the snackbar messages and UI flag updates in one place (the VM), while the use case owns the state transition. Compare to `CapturePhotoUseCase` which returns `kotlin.Result<Uri?>` because the only outcome is success-with-URI or failure-with-throwable.
+Snackbar messages and UI flag updates stay in one place (the VM); the use case owns the state transition.
+
+### Why not `kotlin.Result<T>` everywhere
+
+`CapturePhotoUseCase` returns `kotlin.Result<Uri?>` because the only outcomes are success-with-URI or failure-with-throwable. The toggle use cases return sealed unions because Started/Stopped are **both** success outcomes that demand different UI handling — `kotlin.Result` would collapse that distinction.
 
 ## Threading invariants
 
