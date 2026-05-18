@@ -1,11 +1,15 @@
 package com.debanshu777.popp.ui.features.camera.dual
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.net.Uri
+import android.os.Build
 import android.os.Looper
 import android.util.Log
 import android.util.Size
 import android.view.Surface
+import androidx.annotation.RequiresApi
+import androidx.annotation.RequiresPermission
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
@@ -18,6 +22,7 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.lifecycle.LifecycleOwner
 import com.debanshu777.popp.data.media.MediaStoreGateway
+import kotlinx.coroutines.CoroutineDispatcher
 
 private const val TAG = "DualCameraSession"
 
@@ -242,9 +247,12 @@ class DualCameraSession {
         renderer.onPreviewSurface(surface, width, height)
     }
 
+    @RequiresApi(Build.VERSION_CODES.O)
+    @RequiresPermission(Manifest.permission.RECORD_AUDIO)
     fun startRecording(
         mediaStore: MediaStoreGateway,
         orientationDegrees: Int,
+        ioDispatcher: CoroutineDispatcher,
         onFinished: (Uri?) -> Unit
     ): DualVideoEncoder? {
         // Match encoder pixel aspect to current viewport pixel aspect so the saved MP4 is
@@ -254,7 +262,13 @@ class DualCameraSession {
             renderer.viewportPixelWidth,
             renderer.viewportPixelHeight
         )
-        val encoder = DualVideoEncoder(mediaStore, orientationDegrees, encW, encH)
+        val encoder = DualVideoEncoder(
+            mediaStore = mediaStore,
+            orientationDegrees = orientationDegrees,
+            videoWidth = encW,
+            videoHeight = encH,
+            ioDispatcher = ioDispatcher,
+        )
         encoder.onFinished = onFinished
         if (!encoder.start()) return null
         val surface = encoder.inputSurface ?: return run {

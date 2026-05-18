@@ -5,7 +5,9 @@ import android.os.Build
 import androidx.annotation.RequiresPermission
 import com.debanshu777.popp.data.camera.CameraSessionRepository
 import com.debanshu777.popp.data.media.MediaStoreGateway
+import com.debanshu777.popp.di.qualifiers.IoDispatcher
 import com.debanshu777.popp.ui.features.camera.dual.DualVideoEncoder
+import kotlinx.coroutines.CoroutineDispatcher
 import javax.inject.Inject
 
 /**
@@ -18,12 +20,14 @@ import javax.inject.Inject
  * runtime check is required (`@RequiresApi` only documents; lint alone does not stop
  * execution). Early-return with a snackbar on pre-O devices.
  *
- * No IO dispatcher: `DualVideoEncoder.start` does its own threading (HandlerThread for video
- * + audio loops). MediaStore insert lives inside the encoder, also threaded.
+ * No IO dispatcher hop here: [DualVideoEncoder.start] is non-suspending — it configures
+ * codecs/muxer/AudioRecord synchronously and launches its own video + audio coroutines on
+ * the injected [IoDispatcher]. MediaStore insert lives inside the encoder, also on IO.
  */
 class ToggleDualRecordingUseCase @Inject constructor(
     private val sessionRepository: CameraSessionRepository,
     private val mediaStore: MediaStoreGateway,
+    @IoDispatcher private val ioDispatcher: CoroutineDispatcher,
 ) {
     sealed interface Result {
         data class Started(val encoder: DualVideoEncoder) : Result
@@ -56,6 +60,7 @@ class ToggleDualRecordingUseCase @Inject constructor(
             val encoder = session.startRecording(
                 mediaStore = mediaStore,
                 orientationDegrees = 0,
+                ioDispatcher = ioDispatcher,
                 onFinished = { _ ->
                     // Encoder ended on its own (e.g. error) — clear handle so the next tap
                     // tries a fresh recording.

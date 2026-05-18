@@ -90,17 +90,16 @@ class DualCameraRenderer {
      * Track the Android Surface backing previewSurface. SurfaceHolder may deliver a brand-new
      * Surface on visibility/rotation/size changes; comparing identity here lets us re-create
      * the eglSurface instead of silently rendering to a dead buffer.
+     *
+     * Render-thread-only: both reads and writes occur inside [post] blocks. No [@Volatile]
+     * needed.
      */
-    @Volatile
     private var currentPreviewAndroidSurface: Surface? = null
 
-    @Volatile
     private var encoderInputSurface: Surface? = null
 
-    @Volatile
     private var encoderWidth: Int = 0
 
-    @Volatile
     private var encoderHeight: Int = 0
 
     private var program = 0
@@ -129,21 +128,22 @@ class DualCameraRenderer {
     /**
      * Per-camera negotiated buffer size (post-CameraX resolution selection). Defaults to
      * 1280×720 so the first few frames before [setBufferSize] is called still render sanely.
-     * Drives aspect-correct UV crop math in [buildTexMatrix].
+     * Drives aspect-correct UV crop math in [buildTexMatrix]. Render-thread-only — writes go
+     * through [post], reads happen in [buildTexMatrix] on the render thread.
      */
-    @Volatile var backBufferWidth: Int = 1280
-    @Volatile var backBufferHeight: Int = 720
-    @Volatile var frontBufferWidth: Int = 1280
-    @Volatile var frontBufferHeight: Int = 720
+    var backBufferWidth: Int = 1280
+    var backBufferHeight: Int = 720
+    var frontBufferWidth: Int = 1280
+    var frontBufferHeight: Int = 720
 
     /**
      * Per-camera sensor mount orientation in degrees. Real values come from
      * [CameraInfo.sensorRotationDegrees] after CameraX bind; defaults reflect typical
      * Android phones (back=90, front=270) so first frames are upright even before the
-     * session pushes real values.
+     * session pushes real values. Render-thread-only — same access pattern as buffer dims.
      */
-    @Volatile var backSensorRotationDegrees: Int = 90
-    @Volatile var frontSensorRotationDegrees: Int = 270
+    var backSensorRotationDegrees: Int = 90
+    var frontSensorRotationDegrees: Int = 270
 
     private var backTexId = 0
     private var frontTexId = 0
@@ -164,7 +164,6 @@ class DualCameraRenderer {
     private var released = false
 
     /** First frame timestamp ns; used to rebase camera SurfaceTexture timestamps to start at 0. */
-    @Volatile
     private var firstFrameTimestampNs: Long = -1L
 
     /** Initialize EGL + GL state. Must be called before [surfaceTextureFor] / draws. */

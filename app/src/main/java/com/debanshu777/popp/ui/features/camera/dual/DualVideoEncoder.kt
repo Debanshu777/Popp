@@ -10,15 +10,22 @@ import android.media.MediaMuxer
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
-import android.os.HandlerThread
+import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.view.Surface
 import androidx.annotation.RequiresApi
 import androidx.annotation.RequiresPermission
 import com.debanshu777.popp.data.media.MediaConstants
 import com.debanshu777.popp.data.media.MediaStoreGateway
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.coroutineContext
 
 private const val TAG = "DualVideoEncoder"
 
@@ -44,46 +51,67 @@ private const val AUDIO_BUFFER_SIZE = 4 * 1024
  *    returns a Surface that becomes a 2nd eglSurface in DualCameraRenderer's EGL context.
  *    Renderer draws the composite to BOTH the preview eglSurface AND this encoder eglSurface
  *    each frame. Encoder turns those frames into NAL units.
- *  - Audio: AudioRecord (PCM16 mono 44.1kHz) on its own thread feeds raw bytes into
- *    MediaCodec(AAC).
+ *  - Audio: AudioRecord (PCM16 mono 44.1kHz) on a coroutine on the injected IO dispatcher
+ *    feeds raw bytes into MediaCodec(AAC).
  *  - Muxer: MediaMuxer (MP4) writes encoded video + audio NALU bundles to a MediaStore
  *    file descriptor. Tracks added on first INFO_OUTPUT_FORMAT_CHANGED for each codec, then
  *    muxer.start() once both are ready.
  *
- * Threading:
- *  - Video drain runs on its own HandlerThread.
- *  - Audio capture+encode runs on its own HandlerThread.
- *  - Muxer is locked: track add + writeSampleData go through synchronized blocks.
+ * Threading & lifecycle:
+ *  - Internal [scope] uses [SupervisorJob] + the injected [ioDispatcher].
+ *  - [start] launches a single orchestrator coroutine that fans out to video + audio child
+ *    coroutines via [coroutineScope]. Orchestrator joins both children before tearing down
+ *    shared resources (audioCodec, muxer, fd). This avoids the race where one loop releases
+ *    a codec the other is still draining.
+ *  - State is held in a sealed [State] with two cases: [State.Idle] and [State.Running].
+ *    All resource handles live inside [State.Running] — immutable for the lifetime of one
+ *    recording. Transition is atomic via [@Volatile] state field.
+ *  - [stop] flips [stopRequested]; loops cooperatively flush, signal EOS, and exit.
  */
 class DualVideoEncoder(
     private val mediaStore: MediaStoreGateway,
     private val orientationDegrees: Int,
     private val videoWidth: Int,
     private val videoHeight: Int,
+    private val ioDispatcher: CoroutineDispatcher,
 ) {
-    private var videoCodec: MediaCodec? = null
-    private var audioCodec: MediaCodec? = null
-    private var muxer: MediaMuxer? = null
-    private var outputUri: Uri? = null
-    private var fd: android.os.ParcelFileDescriptor? = null
+
+    /**
+     * Encoder lifecycle. [Running] groups every handle that lives exactly as long as a single
+     * recording — kept immutable so callers can snapshot the bundle without nullable juggling.
+     * Track indices and muxer-started flag remain class-level mutable coordination state since
+     * they evolve *during* [Running] in response to codec callbacks.
+     */
+    private sealed interface State {
+        data object Idle : State
+
+        data class Running(
+            val videoCodec: MediaCodec,
+            val audioCodec: MediaCodec,
+            val muxer: MediaMuxer,
+            val outputUri: Uri,
+            val fd: ParcelFileDescriptor,
+            val audioRecord: AudioRecord,
+            val inputSurface: Surface,
+        ) : State
+    }
+
+    @Volatile
+    private var state: State = State.Idle
 
     private var videoTrackIndex = -1
     private var audioTrackIndex = -1
     private val muxerLock = Any()
     private val muxerStarted = AtomicBoolean(false)
 
-    private val running = AtomicBoolean(false)
     private val stopRequested = AtomicBoolean(false)
     private val endOfStreamSignaled = AtomicBoolean(false)
 
-    private var videoThread: HandlerThread? = null
-    private var audioThread: HandlerThread? = null
-
-    private var audioRecord: AudioRecord? = null
+    private val scope = CoroutineScope(SupervisorJob() + ioDispatcher)
 
     /** The Surface MediaCodec exposes for video input. Wire this as the encoder eglSurface. */
-    var inputSurface: Surface? = null
-        private set
+    val inputSurface: Surface?
+        get() = (state as? State.Running)?.inputSurface
 
     /** Optional callback for the recording finishing (e.g. update UI state, snackbar). */
     var onFinished: ((Uri?) -> Unit)? = null
@@ -95,102 +123,118 @@ class DualVideoEncoder(
     @RequiresApi(Build.VERSION_CODES.O)
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
     fun start(): Boolean {
+        if (state !is State.Idle) return false
+        var partial: State.Running? = null
         try {
-            setupVideo()
-            setupAudio()
-            setupMuxer()
-            running.set(true)
+            val (videoCodec, surface) = setupVideo()
+            val (audioRecord, audioCodec) = setupAudio()
+            val (muxer, uri, fd) = setupMuxer()
+            val running = State.Running(
+                videoCodec = videoCodec,
+                audioCodec = audioCodec,
+                muxer = muxer,
+                outputUri = uri,
+                fd = fd,
+                audioRecord = audioRecord,
+                inputSurface = surface,
+            )
+            partial = running
             stopRequested.set(false)
             endOfStreamSignaled.set(false)
-            startVideoLoop()
-            startAudioLoop()
+            videoTrackIndex = -1
+            audioTrackIndex = -1
+            muxerStarted.set(false)
+            state = running
+            scope.launch { runEncoding(running) }
             return true
         } catch (e: Exception) {
             Log.e(TAG, "start failed", e)
-            cleanup()
+            partial?.let { releaseResources(it) }
             return false
         }
     }
 
-    /** Signal end of stream + wait for both loops to drain remaining buffers, then close muxer. */
+    /** Signal end of stream. Orchestrator drains + cleans up + fires [onFinished]. */
     fun stop() {
-        if (!running.get()) return
+        if (state !is State.Running) return
         stopRequested.set(true)
-        // Loops will see the flag and exit; cleanup is invoked by the video loop on EOS.
     }
 
-    private fun setupVideo() {
+    private suspend fun runEncoding(running: State.Running) {
+        try {
+            coroutineScope {
+                launch { videoLoop(running) }
+                launch { audioLoop(running) }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "runEncoding", e)
+        } finally {
+            releaseResources(running)
+            state = State.Idle
+            onFinished?.invoke(running.outputUri)
+        }
+    }
+
+    private fun setupVideo(): Pair<MediaCodec, Surface> {
         val format = MediaFormat.createVideoFormat(VIDEO_MIME, videoWidth, videoHeight).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, VIDEO_BITRATE)
             setInteger(MediaFormat.KEY_FRAME_RATE, VIDEO_FRAMERATE)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, VIDEO_IFRAME_INTERVAL)
         }
-        videoCodec = MediaCodec.createEncoderByType(VIDEO_MIME).apply {
+        val codec = MediaCodec.createEncoderByType(VIDEO_MIME).apply {
             configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            inputSurface = createInputSurface()
-            start()
         }
+        val surface = codec.createInputSurface()
+        codec.start()
+        return codec to surface
     }
 
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
-    private fun setupAudio() {
+    private fun setupAudio(): Pair<AudioRecord, MediaCodec> {
         val minBuf = AudioRecord.getMinBufferSize(
             AUDIO_SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(AUDIO_BUFFER_SIZE)
-        audioRecord = AudioRecord(
+        val record = AudioRecord(
             MediaRecorder.AudioSource.MIC,
             AUDIO_SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
             minBuf * 2
         )
-        check(audioRecord!!.state == AudioRecord.STATE_INITIALIZED) {
-            "AudioRecord init failed"
-        }
+        check(record.state == AudioRecord.STATE_INITIALIZED) { "AudioRecord init failed" }
 
         val format = MediaFormat.createAudioFormat(AUDIO_MIME, AUDIO_SAMPLE_RATE, AUDIO_CHANNEL_COUNT).apply {
             setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
             setInteger(MediaFormat.KEY_BIT_RATE, AUDIO_BITRATE)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, AUDIO_BUFFER_SIZE)
         }
-        audioCodec = MediaCodec.createEncoderByType(AUDIO_MIME).apply {
+        val codec = MediaCodec.createEncoderByType(AUDIO_MIME).apply {
             configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             start()
         }
+        return record to codec
     }
 
     @RequiresApi(Build.VERSION_CODES.O)
-    private fun setupMuxer() {
+    private fun setupMuxer(): Triple<MediaMuxer, Uri, ParcelFileDescriptor> {
         val name = "${MediaConstants.VIDEO_PREFIX}${System.currentTimeMillis()}.mp4"
         val pending = mediaStore.insertPendingVideo(name)
             ?: error("MediaStore insert returned null")
-        outputUri = pending.uri
-        fd = pending.fd
-        muxer = MediaMuxer(pending.fd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).apply {
-            setOrientationHint(orientationDegrees)
-        }
+        val muxer = MediaMuxer(
+            pending.fd.fileDescriptor,
+            MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
+        ).apply { setOrientationHint(orientationDegrees) }
+        return Triple(muxer, pending.uri, pending.fd)
     }
 
-    private fun startVideoLoop() {
-        val thread = HandlerThread("DualVideoEncoder").apply { start() }
-        videoThread = thread
-        android.os.Handler(thread.looper).post { videoLoop() }
-    }
-
-    private fun startAudioLoop() {
-        val thread = HandlerThread("DualAudioEncoder").apply { start() }
-        audioThread = thread
-        android.os.Handler(thread.looper).post { audioLoop() }
-    }
-
-    private fun videoLoop() {
-        val codec = videoCodec ?: return
+    private suspend fun videoLoop(running: State.Running) {
+        val codec = running.videoCodec
         val info = MediaCodec.BufferInfo()
         try {
-            while (running.get()) {
+            while (coroutineContext.isActive) {
                 if (stopRequested.get() && !endOfStreamSignaled.get()) {
                     codec.signalEndOfInputStream()
                     endOfStreamSignaled.set(true)
@@ -198,14 +242,12 @@ class DualVideoEncoder(
                 val outIdx = codec.dequeueOutputBuffer(info, 10_000L)
                 when {
                     outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
-                        if (stopRequested.get() && endOfStreamSignaled.get()) {
-                            // Encoder draining; small spin until EOS reached.
-                        }
+                        // Encoder draining; loop spins until EOS reached.
                     }
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         synchronized(muxerLock) {
-                            videoTrackIndex = muxer!!.addTrack(codec.outputFormat)
-                            maybeStartMuxer()
+                            videoTrackIndex = running.muxer.addTrack(codec.outputFormat)
+                            maybeStartMuxer(running)
                         }
                     }
                     outIdx >= 0 -> {
@@ -217,12 +259,11 @@ class DualVideoEncoder(
                             buf.position(info.offset)
                             buf.limit(info.offset + info.size)
                             synchronized(muxerLock) {
-                                muxer!!.writeSampleData(videoTrackIndex, buf, info)
+                                running.muxer.writeSampleData(videoTrackIndex, buf, info)
                             }
                         }
                         codec.releaseOutputBuffer(outIdx, false)
                         if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                            running.set(false)
                             break
                         }
                     }
@@ -230,21 +271,18 @@ class DualVideoEncoder(
             }
         } catch (e: Exception) {
             Log.e(TAG, "videoLoop", e)
-        } finally {
-            cleanup()
-            onFinished?.invoke(outputUri)
         }
     }
 
-    private fun audioLoop() {
-        val codec = audioCodec ?: return
-        val record = audioRecord ?: return
+    private suspend fun audioLoop(running: State.Running) {
+        val codec = running.audioCodec
+        val record = running.audioRecord
         val info = MediaCodec.BufferInfo()
         val pcmBuffer = ByteArray(AUDIO_BUFFER_SIZE)
         record.startRecording()
         val startNs = System.nanoTime()
         try {
-            while (running.get()) {
+            while (coroutineContext.isActive) {
                 val read = record.read(pcmBuffer, 0, pcmBuffer.size)
                 if (read <= 0) continue
                 val inIdx = codec.dequeueInputBuffer(10_000L)
@@ -256,20 +294,20 @@ class DualVideoEncoder(
                     val flags = if (stopRequested.get()) MediaCodec.BUFFER_FLAG_END_OF_STREAM else 0
                     codec.queueInputBuffer(inIdx, 0, read, pts, flags)
                 }
-                drainAudioOutput(codec, info)
+                drainAudioOutput(running, codec, info)
                 if (stopRequested.get()) break
             }
             // Final drain after EOS pushed.
-            drainAudioOutput(codec, info, drainAll = true)
+            drainAudioOutput(running, codec, info, drainAll = true)
         } catch (e: Exception) {
             Log.e(TAG, "audioLoop", e)
         } finally {
             try { record.stop() } catch (_: Exception) {}
-            try { record.release() } catch (_: Exception) {}
         }
     }
 
     private fun drainAudioOutput(
+        running: State.Running,
         codec: MediaCodec,
         info: MediaCodec.BufferInfo,
         drainAll: Boolean = false
@@ -280,8 +318,8 @@ class DualVideoEncoder(
                 outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> return
                 outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     synchronized(muxerLock) {
-                        audioTrackIndex = muxer!!.addTrack(codec.outputFormat)
-                        maybeStartMuxer()
+                        audioTrackIndex = running.muxer.addTrack(codec.outputFormat)
+                        maybeStartMuxer(running)
                     }
                 }
                 outIdx >= 0 -> {
@@ -293,7 +331,7 @@ class DualVideoEncoder(
                         buf.position(info.offset)
                         buf.limit(info.offset + info.size)
                         synchronized(muxerLock) {
-                            muxer!!.writeSampleData(audioTrackIndex, buf, info)
+                            running.muxer.writeSampleData(audioTrackIndex, buf, info)
                         }
                     }
                     codec.releaseOutputBuffer(outIdx, false)
@@ -303,40 +341,28 @@ class DualVideoEncoder(
         }
     }
 
-    private fun maybeStartMuxer() {
+    private fun maybeStartMuxer(running: State.Running) {
         if (videoTrackIndex >= 0 && audioTrackIndex >= 0 && !muxerStarted.get()) {
-            muxer!!.start()
+            running.muxer.start()
             muxerStarted.set(true)
         }
     }
 
-    private fun cleanup() {
+    /**
+     * Tear down every handle in [running]. Safe to call exactly once per Running. Best-effort
+     * — each release is wrapped because the encoder may already have errored out underneath.
+     */
+    private fun releaseResources(running: State.Running) {
+        try { running.audioCodec.stop(); running.audioCodec.release() } catch (_: Exception) {}
+        try { running.videoCodec.stop(); running.videoCodec.release() } catch (_: Exception) {}
         try {
-            audioCodec?.stop(); audioCodec?.release()
+            if (muxerStarted.get()) running.muxer.stop()
+            running.muxer.release()
         } catch (_: Exception) {}
-        try {
-            videoCodec?.stop(); videoCodec?.release()
-        } catch (_: Exception) {}
-        try {
-            if (muxerStarted.get()) muxer?.stop()
-            muxer?.release()
-        } catch (_: Exception) {}
-        try {
-            outputUri?.let { mediaStore.finalizePendingVideo(it) }
-        } catch (e: Exception) {
+        try { running.audioRecord.release() } catch (_: Exception) {}
+        try { mediaStore.finalizePendingVideo(running.outputUri) } catch (e: Exception) {
             Log.w(TAG, "MediaStore finalize failed", e)
         }
-        try { fd?.close() } catch (_: Exception) {}
-
-        videoCodec = null
-        audioCodec = null
-        muxer = null
-        fd = null
-        inputSurface = null
-        videoTrackIndex = -1
-        audioTrackIndex = -1
-        muxerStarted.set(false)
-        videoThread?.quitSafely(); videoThread = null
-        audioThread?.quitSafely(); audioThread = null
+        try { running.fd.close() } catch (_: Exception) {}
     }
 }
